@@ -1,0 +1,220 @@
+"""The real page in a phone-sized browser. Needs `npm run build` in web/ and a system Chromium."""
+
+import re
+import shutil
+import threading
+import time
+
+import pytest
+import uvicorn
+from playwright.sync_api import expect, sync_playwright
+
+from immich_asr import config
+from immich_asr.service import Service
+from immich_asr.transcribe import Cue, Word
+from immich_asr.web import WEB_BUILD, create_app
+from tests.fake_immich import KEY, FakeImmich
+from tests.test_app import work
+from tests.test_immich_asr import make_video
+
+CHROMIUM = shutil.which("chromium")
+pytestmark = pytest.mark.skipif(not CHROMIUM or not (WEB_BUILD / "index.html").exists(), reason="needs Chromium and web/build")
+
+
+def cue(text: str, start: float, unsure: str = "") -> Cue:
+    return Cue(tuple(Word(w, start + n * 0.4, start + n * 0.4 + 0.3, 0.2 if w == unsure else 1) for n, w in enumerate(text.split())))
+
+
+CUES = [cue("Okay, are we recording?", 1), cue("Brain your jacket, please.", 5, "Brain"), cue("We walk to the lake.", 9),
+        *(cue(f"Line number {n} here.", 12 + 2 * n) for n in range(8))]
+
+
+@pytest.fixture(scope="module")
+def browser():
+    with sync_playwright() as p:
+        b = p.chromium.launch(executable_path=CHROMIUM, args=["--no-sandbox", "--autoplay-policy=no-user-gesture-required"])
+        yield b
+        b.close()
+
+
+@pytest.fixture(scope="module")
+def clip(tmp_path_factory):
+    path = tmp_path_factory.mktemp("clip") / "clip.mp4"
+    make_video(path, seconds=30, codec="libx264")
+    return path.read_bytes()
+
+
+@pytest.fixture
+def site(tmp_path, clip):
+    """(url, service, fake): two transcribed videos, no background loop."""
+    fake = FakeImmich()
+    fake.add("beach.mp4", clip, duration=30, taken="2024-07-02T00:00:00Z")
+    fake.add("party.mp4", clip, duration=30, taken="2024-07-01T00:00:00Z")
+    env = {"DATA_DIR": str(tmp_path), "IMMICH_API_KEY": KEY, "IMMICH_URL": "http://immich", "APP_PASSWORD": "open sesame"}
+    svc = Service(config.load(env), client=fake.client())
+    svc._scan()
+    work(svc, CUES)
+    server = uvicorn.Server(uvicorn.Config(create_app(svc=svc, background=False), port=0, log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    while not server.started:
+        time.sleep(0.02)
+    yield f"http://127.0.0.1:{server.servers[0].sockets[0].getsockname()[1]}", svc, fake
+    server.should_exit = True
+    thread.join(5)
+
+
+@pytest.fixture
+def page(browser, site):
+    context = browser.new_context(viewport={"width": 390, "height": 844}, has_touch=True)
+    page = context.new_page()
+    page.set_default_timeout(5000)
+    problems = []
+    page.on("pageerror", lambda e: problems.append(str(e)))
+    page.goto(site[0])
+    page.get_by_label("Password").fill("open sesame")
+    page.get_by_role("button", name="Log in").click()
+    expect(page.get_by_role("tab", name="To review 2")).to_be_visible()
+    yield page
+    context.close()
+    assert problems == []
+
+
+def open_video(page, name="beach.mp4"):
+    page.get_by_role("link", name=name).click()
+    expect(page.locator("[data-line]")).to_have_count(len(CUES))
+
+
+def texts(svc, name="beach.mp4") -> list[str]:
+    with svc.store.tx() as c:
+        video = c.execute("SELECT id FROM videos WHERE file_name = ?", (name,)).fetchone()["id"]
+    return [c["text"] for c in svc.store.cues(video)]
+
+
+def saved(page):
+    expect(page.locator("header [role=status]")).to_have_text("Saved")
+
+
+def test_tapping_a_line_plays_it(page):
+    open_video(page)
+    expect(page.locator(".unsure")).to_have_text("Brain")
+    page.locator("[data-line='2'] .words").click()
+    page.wait_for_function("document.querySelector('video').currentTime > 9.1")
+    expect(page.locator(".line.active")).to_contain_text("lake")
+    assert page.evaluate("document.documentElement.scrollWidth") <= 390
+
+
+def test_editing_saves_by_itself(page, site):
+    open_video(page)
+    page.get_by_role("button", name="Edit line at 0:05").click()
+    page.locator("textarea").fill("Bring your jacket, please.")
+    page.wait_for_timeout(1000)  # saved while still typing
+    expect(page.locator("header [role=status]")).to_have_text("Saved")
+    assert texts(site[1])[1] == "Bring your jacket, please."
+    page.locator("textarea").press("Enter")
+    expect(page.locator(".unsure")).to_have_count(0)
+    page.reload()
+    expect(page.locator("[data-line='1']")).to_contain_text("Bring your jacket")
+    assert site[1].store.counts()["in_progress"] == 1
+
+
+def test_split_join_delete_and_undo(page, site):
+    svc = site[1]
+    open_video(page)
+    page.get_by_role("button", name="Edit line at 0:05").click()
+    page.locator("textarea").evaluate("e => e.setSelectionRange(11, 11)")
+    page.get_by_role("button", name="Split").click()
+    saved(page)
+    assert texts(svc)[1:3] == ["Brain your", "jacket, please."]
+    page.locator("[data-line='1'] .pen").click()
+    page.get_by_role("button", name="Join next").click()
+    saved(page)
+    assert texts(svc)[1] == "Brain your jacket, please."
+    page.locator("[data-line='1'] .pen").click()
+    page.get_by_role("button", name="Delete").click()
+    saved(page)
+    assert len(texts(svc)) == len(CUES) - 1
+    page.get_by_role("button", name="Undo").click()
+    saved(page)
+    assert texts(svc) == [c.text for c in CUES]
+
+
+def test_add_a_line_and_cancel_one(page, site):
+    open_video(page)
+    page.locator("video").evaluate("v => { v.currentTime = 7 }")
+    page.get_by_role("button", name="Add line").click()
+    page.locator("textarea").press("Escape")
+    expect(page.locator("[data-line]")).to_have_count(len(CUES))
+    page.get_by_role("button", name="Add line").click()
+    page.locator("textarea").fill("(laughing)")
+    page.get_by_role("button", name="OK", exact=True).click()
+    saved(page)
+    assert texts(site[1])[2] == "(laughing)"
+
+
+def test_leaving_right_after_typing_keeps_the_edit(page, site):
+    open_video(page)
+    page.get_by_role("button", name="Edit line at 0:05").click()
+    page.locator("textarea").fill("Bring it.")
+    page.get_by_label("Back to the list").click()
+    expect(page.get_by_role("tab", name="In progress")).to_be_visible()
+    page.wait_for_timeout(300)
+    assert texts(site[1])[1] == "Bring it."
+
+
+def test_a_change_from_elsewhere_is_not_overwritten(page, site):
+    svc = site[1]
+    open_video(page)
+    video = page.url.split("/")[-1]
+    svc.store.save(video, [{"start": 1, "end": 2, "text": "Other phone", "words": []}], svc.store.video(video)["version"])
+    page.get_by_role("button", name="Edit line at 0:05").click()
+    page.locator("textarea").fill("Mine")
+    page.locator("textarea").press("Enter")
+    page.get_by_role("button", name="Load the latest").click()
+    expect(page.locator("[data-line]")).to_have_count(1)
+    assert texts(svc) == ["Other phone"]
+
+
+def test_done_goes_to_the_next_video(page, site):
+    open_video(page)
+    page.get_by_role("button", name="Done").click()
+    expect(page.get_by_role("heading", name="party.mp4")).to_be_visible()
+    expect(page.locator("[data-line]")).to_have_count(len(CUES))
+    page.get_by_role("button", name="Done").click()
+    expect(page.get_by_text("Nothing to review.")).to_be_visible()
+    assert site[1].store.counts()["done"] == 2
+
+
+def test_search_opens_the_moment(page):
+    page.get_by_role("link", name="Search").click()
+    page.get_by_label("Search what was said").fill("jackets")
+    page.get_by_role("link", name=re.compile("0:05")).first.click()
+    page.wait_for_function("Math.abs(document.querySelector('video')?.currentTime - 5) < 0.1")
+    page.go_back()
+    expect(page.locator("mark").first).to_have_text("jacket")
+
+
+def test_tags_from_settings_to_immich(page, site):
+    _, svc, fake = site
+    page.get_by_role("link", name="Settings").click()
+    page.get_by_label("Proofread", exact=True).fill("Transcript/Checked")
+    page.get_by_text("Dry run", exact=True).click()
+    page.get_by_role("button", name="Save", exact=True).click()
+    expect(page.get_by_text("Would change: 2 videos")).to_be_visible()
+    expect(page.get_by_label("Proofread", exact=True)).to_have_value("transcript/checked")
+    assert fake.writes == []
+    page.get_by_text("On", exact=True).click()
+    page.get_by_role("button", name="Save", exact=True).click()
+    expect(page.get_by_text("About to change: 2 videos")).to_be_visible()
+    svc._sync_tags()
+
+    page.get_by_role("link", name="Transcripts").click()
+    open_video(page)
+    page.get_by_role("button", name="Tags").click()
+    expect(page.locator(".tag")).to_have_text(["transcript/to review"])
+    page.get_by_label("Add a tag").fill("Lake House")
+    page.get_by_role("button", name="Add", exact=True).click()
+    expect(page.locator(".tag")).to_have_count(2)
+    assert "lake house" in fake.tag_ids
+    page.get_by_role("button", name="Remove lake house").click()
+    expect(page.locator(".tag")).to_have_count(1)

@@ -1,0 +1,410 @@
+<script lang="ts">
+  import { onMount, tick } from 'svelte';
+  import { beforeNavigate, goto } from '$app/navigation';
+  import { api, clock, type ApiError, type Cue, type Video } from './api';
+  import { current, insertAt, mergeNext, remove, setText, split } from './cues';
+  import { refresh, toast } from './state.svelte';
+  import TagBox from './TagBox.svelte';
+
+  let { id, startAt }: { id: string; startAt: number | null } = $props();
+
+  const UNSURE = 0.5;
+  const SPEEDS = [1, 1.25, 1.5, 0.75];
+
+  let video = $state<Video | null>(null);
+  let cues = $state.raw<Cue[]>([]);
+  let history = $state.raw<Cue[][]>([]);
+  let loadError = $state('');
+  let playError = $state(false);
+
+  // ---- saving: every change is sent on its own shortly after -------------------
+
+  let version = 0;
+  let saving = $state<'saved' | 'waiting' | 'sending' | 'offline' | 'conflict'>('saved');
+  let timer: ReturnType<typeof setTimeout>;
+  let sending: Promise<void> | null = null;
+
+  function change(next: Cue[], undoable = true) {
+    if (next === cues) return;
+    if (undoable) history = [...history.slice(-99), cues];
+    cues = next;
+    if (saving === 'conflict') return;
+    saving = 'waiting';
+    clearTimeout(timer);
+    timer = setTimeout(save, 800);
+  }
+
+  async function save(leaving = false): Promise<void> {
+    clearTimeout(timer);
+    if (sending) await sending;
+    if (saving !== 'waiting' && saving !== 'offline') return;
+    saving = 'sending';
+    sending = (async () => {
+      try {
+        const body = { version, cues: cues.filter((c) => c.text) };
+        version = (await api.put<{ version: number }>(`/api/videos/${id}/transcript`, body, leaving)).version;
+        if (saving === 'sending') saving = 'saved'; // else it changed meanwhile, and a save is due
+      } catch (e) {
+        const { status, message } = e as ApiError;
+        if (status === 409) saving = 'conflict';
+        else {
+          saving = 'offline';
+          if (status) toast(message);
+          timer = setTimeout(save, 5000);
+        }
+      }
+    })();
+    await sending;
+    sending = null;
+  }
+
+  function leave() {
+    applyDraft();
+    if (saving === 'waiting' || saving === 'offline') save(true);
+  }
+  beforeNavigate(leave);
+
+  function undo() {
+    if (!history.length) return;
+    editing = -1;
+    const before = history[history.length - 1];
+    history = history.slice(0, -1);
+    change(before, false);
+  }
+
+  // ---- playing -------------------------------------------------------------------
+
+  let player = $state<HTMLVideoElement>();
+  let list = $state<HTMLElement>();
+  let paused = $state(true);
+  let speed = $state(1);
+  let active = $state(-1);
+  let stopAt = Infinity;
+  let handsOff = 0; // don't scroll by ourselves until then: they're scrolling
+
+  function watch() {
+    if (!player) return;
+    const at = current(cues, player.currentTime);
+    if (at !== active) {
+      active = at;
+      if (!player.paused && editing < 0 && Date.now() > handsOff) showLine(at);
+    }
+    if (player.currentTime >= stopAt) {
+      stopAt = Infinity;
+      player.pause();
+    }
+    if (!player.paused) requestAnimationFrame(watch);
+  }
+
+  function showLine(i: number) {
+    list?.querySelector(`[data-line="${i}"]`)?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  }
+
+  function play(from: number, until = Infinity) {
+    if (!player) return;
+    stopAt = until;
+    player.currentTime = from;
+    player.play().catch(() => {}); // refused or interrupted: the controls still show the state
+  }
+
+  function toggle() {
+    if (!player) return;
+    stopAt = Infinity;
+    if (player.paused) player.play().catch(() => {});
+    else player.pause();
+  }
+
+  function nextSpeed() {
+    speed = SPEEDS[(SPEEDS.indexOf(speed) + 1) % SPEEDS.length];
+  }
+
+  // ---- editing one line --------------------------------------------------------------
+
+  let editing = $state(-1);
+  let draft = $state('');
+  let base: Cue | null = null; // the line as it was, to keep its word timings while typing
+  let recorded = false; // one undo step for a whole edit, not one per pause in typing
+  let resume = false;
+  let field = $state<HTMLTextAreaElement>();
+  let draftTimer: ReturnType<typeof setTimeout>;
+
+  async function edit(i: number) {
+    if (editing >= 0) i -= finish() && i > editing ? 1 : 0;
+    resume = !!player && !player.paused;
+    player?.pause();
+    base = cues[i];
+    draft = base.text;
+    recorded = false;
+    editing = i;
+    await tick();
+    field?.focus();
+    field?.scrollIntoView({ block: 'center' });
+  }
+
+  function typed() {
+    clearTimeout(draftTimer);
+    draftTimer = setTimeout(applyDraft, 800);
+  }
+
+  function applyDraft() {
+    clearTimeout(draftTimer);
+    if (editing < 0 || !base || !draft.trim() || draft.trim() === cues[editing].text) return;
+    change(setText(cues.with(editing, base), editing, draft), !recorded);
+    recorded = true;
+  }
+
+  /** Close the line. True if it was empty and so is gone. */
+  function finish(): boolean {
+    applyDraft();
+    const emptied = !draft.trim();
+    if (emptied) change(remove(cues, editing), !recorded && !!base?.text);
+    editing = -1;
+    return emptied;
+  }
+
+  function done() {
+    const from = base?.start ?? 0;
+    finish();
+    if (resume) play(from);
+  }
+
+  function cancel() {
+    clearTimeout(draftTimer);
+    const i = editing;
+    editing = -1;
+    if (!base?.text) change(remove(cues, i), false);
+    else if (recorded) undo();
+  }
+
+  function structural(work: (i: number) => Cue[]) {
+    applyDraft();
+    const i = editing;
+    editing = -1;
+    change(work(i));
+  }
+
+  function splitHere() {
+    const at = field?.selectionStart ?? 0;
+    // Positions are in the draft; the saved text has single spaces.
+    const before = draft.slice(0, at).trimStart().replace(/\s+/g, ' ').length;
+    if (!draft.slice(0, at).trim() || !draft.slice(at).trim()) return toast('Put the cursor where the line should split');
+    structural((i) => split(cues, i, before));
+  }
+
+  function addLine() {
+    if (editing >= 0) finish();
+    const [next, i] = insertAt(cues, player?.currentTime ?? 0);
+    cues = next; // not a change until something is typed
+    edit(i);
+  }
+
+  function editKey(e: KeyboardEvent) {
+    if (e.isComposing) return;
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      done();
+    } else if (e.key === 'Escape') cancel();
+  }
+
+  function pageKey(e: KeyboardEvent) {
+    const on = e.target as HTMLElement;
+    if (on.closest('input, textarea, button, a, video, summary') && !on.matches('.words')) return;
+    if (e.ctrlKey || e.metaKey) {
+      if (e.key === 'z') { e.preventDefault(); undo(); }
+    } else if (e.key === ' ') { e.preventDefault(); toggle(); }
+    else if (e.key === 'e' && active >= 0) { e.preventDefault(); edit(active); }
+  }
+
+  // ---- the whole video ------------------------------------------------------------------
+
+  let showTags = $state(false);
+
+  async function load() {
+    try {
+      const v = await api.get<Video>(`/api/videos/${id}`);
+      cues = v.cues;
+      version = v.version;
+      history = [];
+      saving = 'saved';
+      video = v;
+      if (startAt !== null) {
+        active = current(cues, startAt);
+        await tick();
+        showLine(active);
+      }
+    } catch (e: any) {
+      loadError = e.message;
+    }
+  }
+
+  async function setDone(isDone: boolean) {
+    if (editing >= 0) finish();
+    await save();
+    if (saving !== 'saved') return toast("Not saved yet, so it can't be marked done");
+    try {
+      const r = await api.put<{ next: string | null }>(`/api/videos/${id}/review`, { review: isDone ? 'done' : 'in_progress' });
+      refresh();
+      if (!isDone) {
+        video!.review = 'in_progress';
+        return;
+      }
+      toast(r.next ? 'Done. Here is the next one.' : 'Done. That was the last one!');
+      goto(r.next ? `/v/${r.next}` : '/');
+    } catch (e: any) {
+      toast(e.message);
+    }
+  }
+
+  async function revert() {
+    if (!confirm("Go back to the model's text? Your corrections stay in the history, but not on this page.")) return;
+    editing = -1;
+    await save();
+    try {
+      await api.post(`/api/videos/${id}/revert`, { version });
+      await load();
+    } catch (e: any) {
+      toast(e.message);
+    }
+  }
+
+  onMount(() => {
+    load();
+    const hidden = () => document.hidden && leave();
+    document.addEventListener('visibilitychange', hidden);
+    window.addEventListener('pagehide', leave);
+    return () => {
+      document.removeEventListener('visibilitychange', hidden);
+      window.removeEventListener('pagehide', leave);
+      clearTimeout(draftTimer);
+    };
+  });
+
+  const saveText = { saved: 'Saved', waiting: 'Saving…', sending: 'Saving…', offline: 'Not saved, trying again', conflict: '' };
+  const words = (c: Cue) => c.text.split(' ').map((text, i) => ({ text, unsure: (c.words[i]?.[2] ?? 1) < UNSURE }));
+</script>
+
+<svelte:window onkeydown={pageKey} />
+
+{#if loadError}
+  <p class="pad"><span class="err">{loadError}</span> <a href="/">Back</a></p>
+{:else if !video}
+  <p class="pad muted">Loading…</p>
+{:else}
+  <div class="editor">
+    <header>
+      <a class="back" href="/" aria-label="Back to the list">‹</a>
+      <h1>{video.file_name}</h1>
+      <span class={['small', saving === 'offline' ? 'err' : 'muted']} role="status">{saveText[saving]}</span>
+      <details class="menu">
+        <summary aria-label="More">⋯</summary>
+        <div class="card">
+          {#if !video.removed}<a href={video.immich_url} target="_blank" rel="noreferrer">Open in Immich</a>{/if}
+          <a href="/api/videos/{id}/export.vtt" download>Download captions (.vtt)</a>
+          <a href="/api/videos/{id}/export.txt" download>Download text (.txt)</a>
+          <a href="/api/videos/{id}/export.json" download>Download full record (.json)</a>
+          <button class="plain" onclick={revert}>Go back to the original text</button>
+        </div>
+      </details>
+    </header>
+
+    <div class="player">
+      {#if video.removed}
+        <p class="pad muted">This video is no longer in Immich. Its transcript is kept here.</p>
+      {:else}
+        <!-- svelte-ignore a11y_media_has_caption -->
+        <video bind:this={player} bind:paused bind:playbackRate={speed} src="/api/videos/{id}/stream" controls playsinline preload="metadata"
+          onloadedmetadata={() => startAt !== null && player && (player.currentTime = startAt)}
+          onplay={() => requestAnimationFrame(watch)} onseeked={watch} onerror={() => (playError = true)}></video>
+        {#if playError}<p class="pad err small">This video can't be played. Immich may be down, or your browser may not support its format.</p>{/if}
+        <div class="controls">
+          <button onclick={() => player && (player.currentTime -= 5)}>−5 s</button>
+          <button onclick={toggle}>{paused ? 'Play' : 'Pause'}</button>
+          <button onclick={nextSpeed} aria-label="Speed {speed}">{speed}×</button>
+        </div>
+      {/if}
+    </div>
+
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div class="lines" bind:this={list} onwheel={() => (handsOff = Date.now() + 4000)} ontouchmove={() => (handsOff = Date.now() + 4000)}>
+      {#if saving === 'conflict'}
+        <div class="banner" role="alert">This transcript was changed somewhere else, so changes here can't be saved.
+          <button onclick={load}>Load the latest</button></div>
+      {/if}
+      {#each cues as cue, i}
+        {#if i === editing}
+          <div class="edit card" data-line={i}>
+            <textarea bind:this={field} bind:value={draft} oninput={typed} onkeydown={editKey} rows="3" aria-label="Text at {clock(cue.start)}" enterkeyhint="done"></textarea>
+            <div class="row">
+              <button class="primary" onclick={done}>OK</button>
+              {#if !video.removed}<button onclick={() => play(cue.start, Math.max(cue.end, cue.start + 0.5))}>Play line</button>{/if}
+              <button onclick={splitHere}>Split</button>
+              {#if i < cues.length - 1}<button onclick={() => structural((n) => mergeNext(cues, n))}>Join next</button>{/if}
+              <button class="danger" onclick={() => { structural((n) => remove(cues, n)); toast('Line deleted. Undo brings it back.'); }}>Delete</button>
+            </div>
+          </div>
+        {:else}
+          <div class={['line', { active: i === active }]} data-line={i}>
+            <button class="plain words" onclick={() => { if (editing >= 0) finish(); play(cue.start); }} ondblclick={() => edit(i)}>
+              <span class="time">{clock(cue.start)}</span>
+              <span>{#each words(cue) as w, n}{n ? ' ' : ''}{#if w.unsure}<span class="unsure">{w.text}</span>{:else}{w.text}{/if}{/each}</span>
+            </button>
+            <button class="plain pen" aria-label="Edit line at {clock(cue.start)}" onclick={() => edit(i)}>
+              <svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M3 17.2V21h3.8L17.8 10 14 6.2 3 17.2zM20.7 7a1 1 0 000-1.4l-2.3-2.3a1 1 0 00-1.4 0L15.1 5.1l3.8 3.8z" /></svg>
+            </button>
+          </div>
+        {/if}
+      {:else}
+        <p class="muted pad">No speech was found. If you hear some, pause there and use Add line.</p>
+      {/each}
+    </div>
+
+    <footer>
+      {#if showTags}<TagBox {id} mode={video.tag_mode} />{/if}
+      <div class="bar">
+        <button onclick={undo} disabled={!history.length}>Undo</button>
+        <button onclick={addLine}>Add line</button>
+        {#if video.tag_mode !== 'off' && !video.removed}<button aria-expanded={showTags} onclick={() => (showTags = !showTags)}>Tags</button>{/if}
+        <span class="spacer"></span>
+        {#if video.review === 'done'}
+          <button onclick={() => setDone(false)}>Reopen</button>
+        {:else}
+          <button class="primary" onclick={() => setDone(true)}>Done</button>
+        {/if}
+      </div>
+    </footer>
+  </div>
+{/if}
+
+<style>
+  .pad { padding: 1rem; }
+  .editor { height: 100dvh; display: grid; grid-template: auto auto minmax(0, 1fr) auto / minmax(0, 1fr); }
+  header { display: flex; align-items: center; gap: .5rem; padding: 0 .5rem; min-height: 48px; }
+  h1 { flex: 1; margin: 0; font-size: 1rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .back { width: 44px; height: 44px; display: grid; place-items: center; font-size: 1.8rem; text-decoration: none; }
+  .menu { position: relative; }
+  summary { list-style: none; width: 44px; height: 44px; display: grid; place-items: center; font-size: 1.4rem; cursor: pointer; }
+  summary::-webkit-details-marker { display: none; }
+  .menu .card { position: absolute; right: 0; z-index: 10; width: max-content; padding: .3rem; box-shadow: 0 6px 24px #0003; }
+  .menu .card > * { display: flex; align-items: center; justify-content: start; width: 100%; min-height: 44px; padding: 0 .8rem; color: var(--text); text-decoration: none; }
+  video { display: block; width: 100%; height: 32dvh; background: #000; object-fit: contain; }
+  .controls { display: flex; justify-content: center; gap: .5rem; padding: .5rem; border-bottom: 1px solid var(--border); }
+  .controls button { min-width: 84px; }
+  .lines { overflow-y: auto; padding: .5rem; overscroll-behavior: contain; }
+  .line { display: flex; border-radius: 10px; }
+  .line.active { background: var(--primary-soft); }
+  .words { flex: 1; min-width: 0; justify-content: start; align-items: baseline; text-align: left; white-space: normal; gap: .7rem; padding: .6rem .5rem; border-radius: 10px; line-height: 1.45; }
+  .time { color: var(--muted); font-size: .85rem; font-variant-numeric: tabular-nums; min-width: 2.4rem; }
+  .unsure { text-decoration: underline dotted var(--warn) 2px; text-underline-offset: 4px; }
+  .pen { width: 44px; padding: 0; color: var(--muted); }
+  .edit { margin: .4rem 0; padding: .6rem; }
+  textarea { width: 100%; resize: vertical; margin-bottom: .5rem; line-height: 1.45; }
+  footer { border-top: 1px solid var(--border); background: var(--bg); padding-bottom: env(safe-area-inset-bottom); }
+  .bar { display: flex; gap: .5rem; padding: .5rem .75rem; }
+  .bar button { padding: 0 .9rem; }
+  @media (min-width: 900px) {
+    .editor { grid-template: auto minmax(0, 1fr) auto / minmax(0, 1fr) minmax(0, 1fr); }
+    header, footer { grid-column: 1 / -1; }
+    video { height: auto; max-height: 65dvh; }
+    .controls { border: none; }
+  }
+</style>
