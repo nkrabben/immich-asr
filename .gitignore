@@ -1,0 +1,10 @@
+.env
+.venv/
+__pycache__/
+*.log
+*.db
+*.sqlite
+out/
+data/
+.pytest_cache/
+bench*.md
