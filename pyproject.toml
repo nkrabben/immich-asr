@@ -6,9 +6,12 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "av>=19.1",
+    "fastapi>=0.168",
     "httpx>=0.29",
+    "itsdangerous>=2.2",
     "numpy>=2.5",
     "onnx-asr[cpu,hub]>=0.13,<0.14",
+    "uvicorn[standard]>=0.58",
 ]
 
 [project.scripts]
@@ -21,4 +24,6 @@ build-backend = "uv_build"
 [dependency-groups]
 dev = [
     "pytest>=9.2.0",
+    "pytest-playwright>=0.10.0",
+    "pytest-xdist>=3.9.0",
 ]

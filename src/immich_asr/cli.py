@@ -1,20 +1,17 @@
 from __future__ import annotations
 
 import argparse
-import os
+import logging
 import sys
-from pathlib import Path
 
-
-def thread_count(setting: str | None) -> int:
-    """One per CPU unless set lower: more threads than CPUs only slows it down."""
-    available = len(os.sched_getaffinity(0))
-    return max(1, min(int(setting), available)) if setting else available
+from . import config
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(prog="immich-asr", description="Local speech-to-text for videos in Immich")
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("serve", help="run the web app and transcribe new videos")
+    commands.add_parser("worker", help="transcribe what is waiting, then exit (serve starts this itself)")
     b = commands.add_parser("bench", help="transcribe a few videos and report speed, memory and text")
     b.add_argument("--limit", type=int, default=10, help="how many videos [%(default)s]")
     b.add_argument("--min-seconds", type=float, default=10, help="skip shorter videos [%(default)s]")
@@ -22,27 +19,41 @@ def main() -> int:
     b.add_argument("--model", choices=["parakeet-v2", "parakeet-v3"], default="parakeet-v2")
     args = parser.parse_args()
 
-    missing = [name for name in ("IMMICH_URL", "IMMICH_API_KEY") if not os.environ.get(name)]
-    if missing:
-        parser.error(f"set {' and '.join(missing)} in .env")
-    url = os.environ["IMMICH_URL"]
-    os.nice(10)  # for runs outside Docker; in Docker, cpu_shares does this
+    # Each imported only when needed: the web app shouldn't hold the ML libraries in memory.
+    if args.command != "bench":
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+        if args.command == "serve":
+            from .web import main as serve
 
-    # Imported here so --help and setup errors don't wait for the ML libraries.
+            return serve()
+        from .worker import main as work
+
+        logging.getLogger("httpx").setLevel(logging.WARNING)
+        return work()
+
+    cfg = config.load()
+    if not cfg.immich_api_key:
+        parser.error("set IMMICH_API_KEY in .env")
     from .bench import bench
     from .immich_api import ImmichAPI, ImmichError
+    from .worker import be_nice
 
+    be_nice()
     try:
         return bench(
-            ImmichAPI(url, os.environ["IMMICH_API_KEY"]),
-            public_url=os.environ.get("IMMICH_PUBLIC_URL") or url,
-            data_dir=Path(os.environ.get("DATA_DIR", "data")),
+            ImmichAPI(cfg.immich_url, cfg.immich_api_key),
+            public_url=cfg.public_url,
+            data_dir=cfg.data_dir,
             model=args.model,
             limit=args.limit,
             min_seconds=args.min_seconds,
             seed=args.seed,
-            threads=thread_count(os.environ.get("ASR_CPUS")),
+            threads=cfg.threads,
         )
     except ImmichError as e:
         print(f"Immich: {e}", file=sys.stderr)
         return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

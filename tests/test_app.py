@@ -1,0 +1,340 @@
+import io
+import json
+import zipfile
+
+import pytest
+from fastapi.testclient import TestClient
+
+from immich_asr import config, worker
+from immich_asr.immich_api import ImmichAPI
+from immich_asr.service import Service
+from immich_asr.store import Conflict
+from immich_asr.transcribe import Cue, Word
+from immich_asr.web import create_app
+from tests.fake_immich import KEY, FakeImmich
+from tests.test_immich_asr import make_video
+
+WORDS = [("Happy", 1, 1.4, 0.9), ("birthday,", 1.4, 2, 0.95), ("Grandma!", 2, 2.6, 0.3)]
+CUES = [Cue(tuple(Word(*w) for w in WORDS)), Cue((Word("Thanks.", 4, 4.5, 0.99),))]
+
+
+class Finished:
+    """A worker process that has already ended."""
+
+    def __init__(self, code=0):
+        self.code = code
+
+    def poll(self):
+        return self.code
+
+
+@pytest.fixture
+def fake():
+    return FakeImmich()
+
+
+@pytest.fixture
+def svc(fake, tmp_path):
+    cfg = config.load({"DATA_DIR": str(tmp_path), "IMMICH_URL": "http://immich", "IMMICH_API_KEY": KEY,
+                       "IMMICH_PUBLIC_URL": "https://photos.lan", "AUTH_DISABLED": "true"})
+    s = Service(cfg, client=fake.client(), start_worker=lambda: Finished())
+    return s
+
+
+@pytest.fixture
+def web(svc, tmp_path):
+    return TestClient(create_app(svc=svc, background=False, web_dir=tmp_path / "none"))
+
+
+@pytest.fixture
+def clip(tmp_path):
+    make_video(tmp_path / "clip.mp4")
+    return (tmp_path / "clip.mp4").read_bytes()
+
+
+def work(svc, result=CUES):
+    api = ImmichAPI(svc.cfg.immich_url, KEY, client=svc.client, backoff=0)
+    return worker.run(svc.store, api, lambda audio: result, {"model": "test"})
+
+
+def ready(svc, fake, clip, name="a.mp4", result=CUES, **kw) -> str:
+    v = fake.add(name, clip, **kw)
+    svc._scan()
+    assert work(svc, result) == 0
+    return v
+
+
+# ---- queue and worker ----------------------------------------------------------
+
+
+def test_new_videos_are_transcribed_newest_first_and_only_once(svc, fake, clip):
+    old = fake.add("old.mp4", clip, taken="2020-01-01T00:00:00Z")
+    new = fake.add("new.mp4", clip, taken="2024-01-01T00:00:00Z")
+    svc._scan()
+    assert svc.store.claim()["id"] == new
+    svc.store.recover()
+    work(svc)
+    svc._scan()
+    assert svc.store.counts()["to_review"] == 2 and svc.store.counts()["waiting"] == 0
+    assert svc.store.original(old)["provenance"] == {"model": "test"}
+
+
+def test_a_broken_video_fails_alone_and_can_be_retried(svc, fake, clip, web):
+    bad = fake.add("bad.mp4", b"not a video")
+    ready(svc, fake, clip)
+    assert svc.store.counts()["failed"] == 1 and svc.store.counts()["to_review"] == 1
+    fake.files[bad] = clip
+    web.post(f"/api/videos/{bad}/retry")
+    work(svc)
+    assert svc.store.counts()["failed"] == 0
+
+
+def test_immich_going_down_is_not_the_videos_fault(svc, fake, clip):
+    v = fake.add("a.mp4", clip)
+    svc._scan()
+    fake.down = True
+    assert work(svc) == worker.IMMICH_DOWN
+    assert (svc.store.video(v)["state"], svc.store.video(v)["attempts"]) == ("waiting", 0)
+
+
+def test_interrupted_three_times_gives_up(svc, fake):
+    v = fake.add("a.mp4")
+    svc._scan()
+    for expected in ("waiting", "waiting", "failed"):
+        svc.store.claim()
+        svc.store.recover()
+        assert svc.store.video(v)["state"] == expected
+
+
+def test_out_of_memory_fails_that_video_and_goes_on(svc, fake):
+    fake.add("a.mp4")
+    fake.add("b.mp4")
+    svc._scan()
+    started = []
+
+    def start():
+        started.append(svc.store.claim())
+        return Finished(-9)
+
+    svc._start_worker = start
+    for _ in range(4):
+        svc._run_worker()
+    assert len(started) == 2 and svc.store.counts()["failed"] == 2
+    assert "memory" in svc.store.view("failed")[0]["error"]
+
+
+def test_a_worker_that_dies_at_startup_is_not_restarted_in_a_loop(svc, fake):
+    fake.add("a.mp4")
+    svc._scan()
+    started = []
+    svc._start_worker = lambda: started.append(1) or Finished(1)
+    for _ in range(5):
+        svc._run_worker()
+    assert len(started) == 1 and svc.store.counts()["waiting"] == 1
+
+
+def test_removed_videos_keep_their_transcript(svc, fake, clip):
+    v = ready(svc, fake, clip)
+    fake.add("other.mp4", clip)
+    gone = fake.videos.pop(v)
+    svc._scan()
+    assert svc.store.counts()["removed"] == 1 and len(svc.store.cues(v)) == 2
+    fake.videos[v] = gone
+    svc._scan()
+    assert svc.store.counts()["removed"] == 0
+
+
+def test_an_empty_listing_does_not_mark_everything_removed(svc, fake, clip):
+    ready(svc, fake, clip)
+    fake.videos.clear()
+    svc._scan()
+    assert "right API key" in svc.scan_error and svc.store.counts()["to_review"] == 1
+
+
+# ---- proofreading --------------------------------------------------------------
+
+
+def test_edits_never_touch_the_original(svc, fake, clip, web):
+    v = ready(svc, fake, clip)
+    got = web.get(f"/api/videos/{v}").json()
+    assert got["cues"][0]["words"][2] == [2, 2.6, 0.3] and got["immich_url"] == f"https://photos.lan/photos/{v}"
+    cues = got["cues"]
+    cues[0]["text"] = "Happy  birthday, Grandpa!"
+    cues[1]["text"] = "Oh, thank you."
+    r = web.put(f"/api/videos/{v}/transcript", json={"version": got["version"], "cues": cues})
+    again = web.get(f"/api/videos/{v}").json()
+    assert again["version"] == r.json()["version"] and again["review"] == "in_progress" and again["corrected"]
+    assert again["cues"][0]["text"] == "Happy birthday, Grandpa!" and len(again["cues"][0]["words"]) == 3
+    assert again["cues"][1]["words"] == []  # the word count changed
+    assert svc.store.original(v)["cues"][0]["text"] == "Happy birthday, Grandma!"
+
+    web.post(f"/api/videos/{v}/revert", json={"version": again["version"]})
+    assert web.get(f"/api/videos/{v}").json()["cues"][0]["text"] == "Happy birthday, Grandma!"
+    with svc.store.tx() as c:
+        assert [r["kind"] for r in c.execute("SELECT kind FROM revisions")] == ["edit", "revert"]
+
+
+def test_a_stale_save_is_refused(svc, fake, clip, web):
+    v = ready(svc, fake, clip)
+    version = web.get(f"/api/videos/{v}").json()["version"]
+    svc.store.save(v, [], version)
+    assert web.put(f"/api/videos/{v}/transcript", json={"version": version, "cues": []}).status_code == 409
+    with pytest.raises(Conflict):
+        svc.store.revert(v, version)
+
+
+def test_lines_can_be_written_where_no_speech_was_found(svc, fake, clip, web):
+    v = ready(svc, fake, clip, result=[])
+    assert svc.store.counts()["no_speech"] == 1
+    version = web.get(f"/api/videos/{v}").json()["version"]
+    web.put(f"/api/videos/{v}/transcript", json={"version": version, "cues": [{"start": 1, "end": 2, "text": "(whisper) hi"}]})
+    assert svc.store.counts()["in_progress"] == 1
+
+
+def test_done_leads_to_the_next_video(svc, fake, clip, web):
+    a, b = ready(svc, fake, clip, "a.mp4"), ready(svc, fake, clip, "b.mp4")
+    assert web.put(f"/api/videos/{a}/review", json={"review": "done"}).json()["next"] == b
+    assert web.put(f"/api/videos/{b}/review", json={"review": "done"}).json()["next"] is None
+
+
+def test_search_finds_word_forms_and_corrections(svc, fake, clip, web):
+    v = ready(svc, fake, clip)
+    assert web.get("/api/search?q=birthdays").json()[0]["lines"] == [{"start": 1, "text": "Happy \x02birthday\x03, Grandma!"}]
+    assert web.get("/api/search?q=gran").json()  # half typed
+    svc.store.save(v, [{"start": 0, "end": 1, "text": "Tractor", "words": []}], svc.store.video(v)["version"])
+    assert not web.get("/api/search?q=birthday").json() and web.get("/api/search?q=tractor").json()
+    for odd in ('"', "* AND (", "NEAR(", "-", "", "don't"):
+        assert web.get("/api/search", params={"q": odd}).status_code == 200
+
+
+def test_video_ranges_pass_through(svc, fake, clip, web):
+    v = ready(svc, fake, clip)
+    r = web.get(f"/api/videos/{v}/stream", headers={"range": "bytes=2-5"})
+    assert (r.status_code, r.content) == (206, clip[2:6]) and r.headers["content-range"].startswith("bytes 2-5/")
+    assert web.get("/api/videos/nope/stream").status_code == 404
+
+
+def test_export(svc, fake, clip, web):
+    v = ready(svc, fake, clip, "IMG/../1 <x>.mp4")
+    ready(svc, fake, clip, "b.mp4")
+    svc.store.save(v, [{"start": 61.5, "end": 62, "text": "a < b", "words": []}], svc.store.video(v)["version"])
+    assert "00:01:01.500 --> 00:01:02.000\na &lt; b\n" in web.get(f"/api/videos/{v}/export.vtt").text
+    record = json.loads(web.get(f"/api/videos/{v}/export.json").text)
+    assert record["original"][0]["text"].startswith("Happy") and record["corrected"][0]["text"] == "a < b"
+    names = zipfile.ZipFile(io.BytesIO(web.get("/api/export.zip").content)).namelist()
+    assert len(names) == 6 and not any(".." in n or "<" in n for n in names)
+
+
+# ---- tags ----------------------------------------------------------------------
+
+NAMES = {"to_review": "transcript/to review", "done": "transcript/done", "no_speech": "transcript/no speech"}
+
+
+def tag_settings(web, mode="on", **names):
+    r = web.put("/api/settings/tags", json={"mode": mode, "names": {**NAMES, **names}})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_nothing_is_written_until_tags_are_on(svc, fake, clip, web):
+    v = ready(svc, fake, clip)
+    svc._sync_tags()
+    assert tag_settings(web, "dry_run")["preview"][0]["add"] == "transcript/to review"
+    svc._sync_tags()
+    assert "Dry run" in web.post(f"/api/videos/{v}/tags", json={"name": "x"}).json()["detail"]
+    assert fake.writes == [] and fake.tag_ids == {}
+
+
+def test_status_tags_follow_the_review(svc, fake, clip, web):
+    v, quiet = ready(svc, fake, clip), ready(svc, fake, clip, "q.mp4", result=[])
+    tag_settings(web)
+    svc._sync_tags()
+    assert fake.tags_on(v) == {"transcript/to review"} and fake.tags_on(quiet) == {"transcript/no speech"}
+    web.put(f"/api/videos/{v}/review", json={"review": "done"})
+    svc._sync_tags()
+    assert fake.tags_on(v) == {"transcript/done"}
+    count = len(fake.writes)
+    svc._sync_tags()
+    assert len(fake.writes) == count
+
+
+def test_renaming_a_status_tag_moves_its_videos(svc, fake, clip, web):
+    v = ready(svc, fake, clip)
+    tag_settings(web)
+    svc._sync_tags()
+    assert tag_settings(web, to_review=" ASR / Needs  Review ")["names"]["to_review"] == "asr/needs review"
+    svc._sync_tags()
+    assert fake.tags_on(v) == {"asr/needs review"}
+    tag_settings(web, to_review="")  # blank: don't use this one
+    svc._sync_tags()
+    assert fake.tags_on(v) == set()
+    r = web.put("/api/settings/tags", json={"mode": "on", "names": {**NAMES, "done": "Transcript/To Review"}})
+    assert r.status_code == 400
+
+
+def test_own_tags_are_lower_case_but_reuse_existing_ones(svc, fake, clip, web):
+    v = ready(svc, fake, clip)
+    tag_settings(web, to_review="")
+    fake.make_tag("People/Grandma")
+    assert web.post(f"/api/videos/{v}/tags", json={"name": "people/grandma"}).json()["name"] == "People/Grandma"
+    web.post(f"/api/videos/{v}/tags", json={"name": "Birthday Party"})
+    assert fake.tags_on(v) == {"People/Grandma", "birthday party"}
+    tag = next(t for t in web.get(f"/api/videos/{v}/tags").json() if t["name"] == "birthday party")
+    web.delete(f"/api/videos/{v}/tags/{tag['id']}")
+    assert fake.tags_on(v) == {"People/Grandma"}
+
+
+def test_tags_that_were_already_there_are_never_removed(svc, fake, clip, web):
+    v = ready(svc, fake, clip)
+    mine, status = fake.make_tag("family"), fake.make_tag("transcript/to review")
+    fake.on |= {(mine, v), (status, v)}
+    tag_settings(web)
+    svc._sync_tags()
+    web.post(f"/api/videos/{v}/tags", json={"name": "family"})
+    assert not any(t["removable"] for t in web.get(f"/api/videos/{v}/tags").json())
+    assert web.delete(f"/api/videos/{v}/tags/{mine}").status_code == 400
+    web.post(f"/api/videos/{v}/tags", json={"name": "new"})
+    assert web.post("/api/settings/tags/undo").json() == {"removed": 1}
+    assert fake.tags_on(v) == {"family", "transcript/to review"}
+    assert svc.tagger.mode == "off"
+
+
+def test_a_status_tag_deleted_in_immich_is_no_problem(svc, fake, clip, web):
+    v = ready(svc, fake, clip)
+    tag_settings(web)
+    svc._sync_tags()
+    fake.on.clear()
+    del fake.tag_ids["transcript/to review"]
+    web.put(f"/api/videos/{v}/review", json={"review": "done"})
+    svc._sync_tags()
+    assert svc.tag_error is None and fake.tags_on(v) == {"transcript/done"}
+
+
+# ---- login and connection ------------------------------------------------------
+
+
+def test_login(fake, tmp_path):
+    svc = Service(config.load({"DATA_DIR": str(tmp_path), "IMMICH_API_KEY": KEY}), client=fake.client())
+    app = create_app(svc=svc, background=False)
+    web = TestClient(app)
+    for path in ("/api/status", "/api/export.zip", "/api/videos/x/stream", "/api/settings/connection"):
+        assert web.get(path).status_code == 401
+    assert web.post("/api/setup", json={"code": "wrong", "password": "long enough"}).status_code == 401
+    assert web.post("/api/setup", json={"code": app.state.auth.setup_code, "password": "long enough"}).status_code == 200
+    assert web.get("/api/status").status_code == 200
+    other = TestClient(app)
+    assert other.get("/api/status").status_code == 401
+    assert other.post("/api/setup", json={"code": app.state.auth.setup_code, "password": "takeover!"}).status_code == 409
+    assert other.post("/api/login", json={"password": "nope"}).status_code == 401
+    assert other.post("/api/login", json={"password": "long enough"}).status_code == 200
+    assert other.get("/api/status").status_code == 200
+
+
+def test_the_key_is_never_shown_or_sent_elsewhere(svc, web):
+    assert KEY not in web.get("/api/settings/connection").text and KEY not in repr(svc.cfg)
+    r = web.put("/api/settings/connection", json={"immich_url": "http://evil"})
+    assert r.status_code == 400 and "again" in r.json()["detail"]
+    r = web.put("/api/settings/connection", json={"immich_url": "http://immich", "immich_api_key": "bad"})
+    assert r.status_code == 502 and svc.cfg.immich_api_key == KEY
+    r = web.put("/api/settings/connection", json={"immich_url": "http://other", "immich_api_key": KEY})
+    assert r.json() == {"version": "4.0.1"} and svc.cfg.immich_url == "http://other"

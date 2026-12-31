@@ -1,0 +1,198 @@
+"""Everything this app changes in Immich, which is only tags.
+
+Off until enabled in Settings. "dry_run" shows what would change. Tags that
+were on a video before this app came along are never removed.
+"""
+
+from __future__ import annotations
+
+import threading
+from typing import Literal
+
+from .immich_api import ImmichAPI, ImmichError
+from .store import Store, now
+
+Mode = Literal["off", "dry_run", "on"]
+Status = Literal["to_review", "done", "no_speech"]
+
+DEFAULT_NAMES: dict[Status, str] = {
+    "to_review": "transcript/to review",
+    "done": "transcript/done",
+    "no_speech": "transcript/no speech",
+}
+
+
+def clean(name: str) -> str:
+    """Tags are lower case here. "/" separates levels."""
+    return "/".join(part for p in name.split("/") if (part := " ".join(p.split()))).lower()
+
+
+class Tagger:
+    def __init__(self, store: Store):
+        self.store = store
+        self.lock = threading.Lock()  # the scheduler and the web page both apply tags
+
+    # ---- settings ---------------------------------------------------------------
+
+    @property
+    def mode(self) -> Mode:
+        return self.store.settings().get("tag_mode", "off")
+
+    def names(self) -> dict[Status, str]:
+        """An empty name means: don't use that status tag."""
+        saved = self.store.settings()
+        return {k: saved.get(f"tag_{k}", default) for k, default in DEFAULT_NAMES.items()}
+
+    def configure(self, mode: Mode, names: dict[Status, str]) -> None:
+        cleaned = {k: clean(names[k]) for k in DEFAULT_NAMES}
+        used = [n for n in cleaned.values() if n]
+        if len(used) != len(set(used)):
+            raise ValueError("Two status tags can't have the same name")
+        self.store.set(tag_mode=mode, **{f"tag_{k}": n for k, n in cleaned.items()})
+
+    # ---- status tags --------------------------------------------------------------
+
+    def pending(self) -> list[dict]:
+        """Videos whose status tag isn't what it should be: {video_id, file_name, add, remove}."""
+        names = self.names()
+        with self.store.tx() as c:
+            rows = c.execute(
+                """SELECT v.id, v.file_name, v.state, v.review, t.name, t.tag_id, t.ours FROM videos v
+                   LEFT JOIN applied_tags t ON t.video_id = v.id AND t.kind = 'status'
+                   WHERE v.missing_since IS NULL AND (v.state IN ('ready', 'no_speech') OR t.name IS NOT NULL)
+                   ORDER BY v.taken_at DESC, v.id"""
+            ).fetchall()
+        videos: dict[str, dict] = {}
+        for r in rows:
+            status = None
+            if r["state"] == "no_speech":
+                status = "no_speech"
+            elif r["state"] == "ready":
+                status = "done" if r["review"] == "done" else "to_review"
+            wanted = names[status] if status else ""
+            v = videos.setdefault(r["id"], {"video_id": r["id"], "file_name": r["file_name"], "add": wanted, "remove": []})
+            if r["name"] and r["name"] == wanted:
+                v["add"] = ""
+            elif r["name"]:
+                v["remove"].append({"id": r["tag_id"], "name": r["name"], "ours": bool(r["ours"])})
+        return [v for v in videos.values() if v["add"] or v["remove"]]
+
+    def sync(self, api: ImmichAPI) -> int:
+        """Bring status tags up to date. Safe to repeat; returns how many videos changed."""
+        if self.mode != "on":
+            return 0
+        with self.lock:
+            changes = self.pending()
+            if not changes:
+                return 0
+            existing = api.tags()
+            for change in changes:
+                if name := change["add"]:
+                    tag_id = self._resolve(api, name, existing)
+                    self._add(api, change["video_id"], tag_id, name, "status")
+                for old in change["remove"]:
+                    self._remove(api, change["video_id"], old["id"], old["name"], old["ours"])
+            return len(changes)
+
+    # ---- the user's own tags --------------------------------------------------------
+
+    def of_video(self, api: ImmichAPI, video_id: str) -> list[dict]:
+        with self.store.tx() as c:
+            applied = {r["tag_id"]: r for r in c.execute("SELECT * FROM applied_tags WHERE video_id = ?", (video_id,))}
+        return [
+            {"id": i, "name": name, "removable": i in applied and bool(applied[i]["ours"]) and applied[i]["kind"] == "own"}
+            for name, i in sorted(api.asset_tags(video_id).items())
+        ]
+
+    def add_own(self, api: ImmichAPI, video_id: str, name: str) -> str:
+        name = clean(name)
+        if not name:
+            raise ValueError("Type a tag name")
+        self._require_on()
+        with self.lock:
+            existing = api.tags()
+            tag_id = self._resolve(api, name, existing)
+            name = next((n for n, i in existing.items() if i == tag_id), name)
+            self._add(api, video_id, tag_id, name, "own")
+        return name
+
+    def remove_own(self, api: ImmichAPI, video_id: str, tag_id: str) -> None:
+        self._require_on()
+        with self.lock:
+            with self.store.tx() as c:
+                r = c.execute(
+                    "SELECT * FROM applied_tags WHERE video_id = ? AND tag_id = ? AND kind = 'own' AND ours = 1",
+                    (video_id, tag_id),
+                ).fetchone()
+            if not r:
+                raise ValueError("This app didn't add that tag, so remove it in Immich")
+            self._remove(api, video_id, tag_id, r["name"], True)
+
+    def undo_all(self, api: ImmichAPI) -> int:
+        """Take off every tag this app added, and switch tagging off so they don't come back."""
+        self.store.set(tag_mode="off")
+        with self.lock:
+            with self.store.tx() as c:
+                rows = c.execute(
+                    """SELECT t.* FROM applied_tags t JOIN videos v ON v.id = t.video_id
+                       WHERE v.missing_since IS NULL"""
+                ).fetchall()
+            for r in rows:
+                self._remove(api, r["video_id"], r["tag_id"], r["name"], bool(r["ours"]))
+            return sum(r["ours"] for r in rows)
+
+    def log(self, limit: int = 200) -> list[dict]:
+        with self.store.tx() as c:
+            return [
+                dict(r)
+                for r in c.execute(
+                    """SELECT l.at, l.action, l.name, l.video_id, v.file_name FROM tag_log l
+                       LEFT JOIN videos v ON v.id = l.video_id ORDER BY l.id DESC LIMIT ?""",
+                    (limit,),
+                )
+            ]
+
+    # ---- plumbing -------------------------------------------------------------------
+
+    def _require_on(self) -> None:
+        if self.mode == "dry_run":
+            raise ValueError("Dry run is on, so nothing was changed in Immich")
+        if self.mode == "off":
+            raise ValueError("Tags are switched off in Settings")
+
+    @staticmethod
+    def _resolve(api: ImmichAPI, name: str, existing: dict[str, str]) -> str:
+        """Use a tag that's already there, however it's capitalised, before making a new one."""
+        if name in existing:
+            return existing[name]
+        for other, tag_id in existing.items():
+            if other.lower() == name:
+                return tag_id
+        existing[name] = api.upsert_tag(name)
+        return existing[name]
+
+    def _add(self, api: ImmichAPI, video_id: str, tag_id: str, name: str, kind: str) -> None:
+        added = api.tag(tag_id, video_id)
+        with self.store.tx(write=True) as c:
+            # If it was there already, keep what we knew about who added it.
+            c.execute(
+                """INSERT INTO applied_tags VALUES (?, ?, ?, ?, ?) ON CONFLICT(video_id, tag_id)
+                   DO UPDATE SET name = excluded.name, kind = excluded.kind, ours = max(ours, excluded.ours)""",
+                (video_id, tag_id, name, kind, added),
+            )
+            if added:
+                c.execute("INSERT INTO tag_log (at, video_id, action, name) VALUES (?, ?, 'add', ?)", (now(), video_id, name))
+
+    def _remove(self, api: ImmichAPI, video_id: str, tag_id: str, name: str, ours: bool) -> None:
+        removed = False
+        if ours:
+            try:
+                removed = api.untag(tag_id, video_id)
+            except ImmichError:
+                # Fine if the whole tag was deleted in Immich; otherwise it's a real error.
+                if tag_id in api.tags().values():
+                    raise
+        with self.store.tx(write=True) as c:
+            c.execute("DELETE FROM applied_tags WHERE video_id = ? AND tag_id = ?", (video_id, tag_id))
+            if removed:
+                c.execute("INSERT INTO tag_log (at, video_id, action, name) VALUES (?, ?, 'remove', ?)", (now(), video_id, name))

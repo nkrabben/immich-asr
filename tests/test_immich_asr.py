@@ -8,7 +8,7 @@ import pytest
 
 from immich_asr.audio import SAMPLE_RATE, read_audio
 from immich_asr.bench import run_one, sample
-from immich_asr.cli import thread_count
+from immich_asr.config import thread_count
 from immich_asr.immich_api import ImmichAPI, ImmichError, Video
 from immich_asr.transcribe import Word, cues_from_words, words_from_tokens
 
@@ -26,11 +26,13 @@ def video(id_: str = "a", duration: float = 60) -> Video:
     return Video(id_, f"{id_}.mp4", "x", "2024", duration)
 
 
-def make_video(path: Path, *, audio_delay: float = 0, audio: bool = True, seconds: float = 2) -> None:
+def make_video(path: Path, *, audio_delay: float = 0, audio: bool = True, seconds: float = 2,
+               codec: str = "mpeg4") -> None:
     """A black clip whose audio, if any, is a tone that starts after audio_delay."""
     with av.open(str(path), "w", format="mp4") as c:
-        v = c.add_stream("mpeg4", rate=10)
-        v.width = v.height = 64
+        v = c.add_stream(codec, rate=10)
+        v.codec_context.width = v.codec_context.height = 64
+        v.codec_context.pix_fmt = "yuv420p"
         a = c.add_stream("aac", rate=48_000, layout="mono") if audio else None
         for i in range(int((seconds + audio_delay) * 10)):
             frame = av.VideoFrame.from_ndarray(np.zeros((64, 64, 3), np.uint8), format="rgb24")

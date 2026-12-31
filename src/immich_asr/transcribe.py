@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from importlib.metadata import version
 
 import numpy as np
 import onnx_asr
@@ -70,6 +71,15 @@ class Cue:
     def text(self) -> str:
         return " ".join(w.text for w in self.words)
 
+    def compact(self) -> dict:
+        """The stored form; see store.py."""
+        return {
+            "start": round(self.start, 2),
+            "end": round(self.end, 2),
+            "text": self.text,
+            "words": [[round(w.start, 2), round(w.end, 2), round(w.confidence, 2)] for w in self.words],
+        }
+
 
 def words_from_tokens(
     tokens: list[str], starts: list[float], ends: list[float], logprobs: list[float], offset: float
@@ -120,6 +130,11 @@ class Transcriber:
             self.ref.name, revision=self.ref.revision, quantization=self.ref.quantization, sess_options=options
         )
         self._asr = asr.with_timestamps().with_vad(vad, **VAD_OPTIONS)
+        self.provenance = {
+            "model": asdict(self.ref),
+            "vad": {**asdict(VAD), "options": VAD_OPTIONS},
+            "software": {p: version(p) for p in ("immich-asr", "onnx-asr", "onnxruntime")},
+        }
 
     def __call__(self, audio: np.ndarray) -> list[Cue]:
         words: list[Word] = []
