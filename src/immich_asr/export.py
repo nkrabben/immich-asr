@@ -20,8 +20,24 @@ def _vtt(cues: list[dict]) -> str:
     def escape(text: str) -> str:
         return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
-    blocks = [f"{_time(c['start'])} --> {_time(max(c['end'], c['start'] + 0.1))}\n{escape(c['text'])}\n" for c in cues]
+    def line(cue: dict) -> str:
+        who = cue.get("speaker")
+        return (f"<v {escape(who)}>" if who else "") + escape(cue["text"])
+
+    blocks = [f"{_time(c['start'])} --> {_time(max(c['end'], c['start'] + 0.1))}\n{line(c)}\n" for c in cues]
     return "\n".join(["WEBVTT\n", *blocks])
+
+
+def _txt(cues: list[dict]) -> str:
+    """A name goes before its first line, not before every line."""
+    out, last = [], ""
+    for cue in cues:
+        who = cue.get("speaker", "")
+        if who != last:
+            out.append(f"\n{who}:" if who else "")
+        out.append(cue["text"])
+        last = who
+    return "\n".join(out).strip() + "\n"
 
 
 def export(store: Store, video: sqlite3.Row, kind: str) -> str:
@@ -29,8 +45,8 @@ def export(store: Store, video: sqlite3.Row, kind: str) -> str:
     if kind == "vtt":
         return _vtt(cues)
     if kind == "txt":
-        return "\n".join(c["text"] for c in cues) + "\n"
-    original, revision = store.original(video["id"]), store.revision(video["id"])
+        return _txt(cues)
+    original, revision, voices = store.original(video["id"]), store.revision(video["id"]), store.voices(video["id"])
     record = {
         "immich_asset_id": video["id"],
         "file_name": video["file_name"],
@@ -45,7 +61,8 @@ def export(store: Store, video: sqlite3.Row, kind: str) -> str:
         "word_format": ["start", "end", "confidence"],
         "original": original["cues"] if original else [],
         "corrected_at": revision and revision["updated_at"],
-        "corrected": revision and revision["cues"],
+        "corrected": revision and cues,
+        "voices": voices and {k: voices[k] for k in ("created_at", "provenance", "turns")},
     }
     return json.dumps(record, indent=1, ensure_ascii=False)
 

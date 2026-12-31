@@ -2,8 +2,9 @@
   import { onMount, tick } from 'svelte';
   import { beforeNavigate, goto } from '$app/navigation';
   import { api, clock, precise, type ApiError, type Cue, type Video } from './api';
-  import { current, insertAt, mergeNext, remove, setText, setTime, split } from './cues';
-  import { refresh, toast } from './state.svelte';
+  import { current, insertAt, mergeNext, remove, setSpeaker, setText, setTime, split, type Scope } from './cues';
+  import { app, refresh, toast } from './state.svelte';
+  import SpeakerBox from './SpeakerBox.svelte';
   import TagBox from './TagBox.svelte';
 
   let { id, startAt }: { id: string; startAt: number | null } = $props();
@@ -27,6 +28,7 @@
 
   function change(next: Cue[], undoable = true) {
     if (next === cues) return;
+    naming = -1; // its line may have moved
     if (undoable) history = [...history.slice(-99), cues];
     cues = next;
     if (saving === 'conflict') return;
@@ -279,6 +281,59 @@
 
   let showTags = $state(false);
 
+  // ---- speakers --------------------------------------------------------------------------
+
+  let naming = $state(-1); // the line whose speaker is being picked
+  const speakerOf = (c: Cue) => c.speaker ?? '';
+  const inUse = $derived([...new Set(cues.map(speakerOf))].filter(Boolean));
+  const finding = $derived(video?.voices === 'waiting' || video?.voices === 'working');
+
+  function pickFor(i: number) {
+    showTags = false;
+    naming = naming === i ? -1 : i;
+  }
+
+  function pick(name: string, scope: Scope) {
+    const i = naming; // saving the draft closes the picker
+    applyDraft();
+    const next = setSpeaker(cues, i, name, scope);
+    change(next, !(editing >= 0 && recorded));
+    if (editing >= 0 && base) {
+      recorded = true;
+      base = { ...base, speaker: next[editing].speaker };
+    }
+  }
+
+  async function findAgain() {
+    const answer = prompt('How many people speak in this video? Leave empty to let the app work it out.\n\nThis replaces the names on all lines.', '');
+    if (answer === null) return;
+    const count = answer.trim() ? Number(answer) : null;
+    if (count !== null && !(Number.isInteger(count) && count >= 1 && count <= 20)) return toast('Type a number from 1 to 20');
+    if (editing >= 0) finish();
+    await save();
+    if (saving !== 'saved') return toast('Not saved yet. Try again in a moment.');
+    try {
+      await api.post(`/api/videos/${id}/voices`, { version, count });
+      await load();
+    } catch (e: any) {
+      toast(e.message);
+    }
+  }
+
+  // Show the speakers when they're ready, but never while something here is unsaved or being edited.
+  $effect(() => {
+    if (!finding) return;
+    const t = setInterval(async () => {
+      if (document.hidden || saving !== 'saved' || editing >= 0 || naming >= 0) return;
+      const v = await api.get<Video>(`/api/videos/${id}`).catch(() => null);
+      if (!v || v.voices === 'waiting' || v.voices === 'working') return;
+      if (saving !== 'saved' || editing >= 0 || naming >= 0 || v.version !== version) return;
+      cues = v.cues;
+      video = v;
+    }, 3000);
+    return () => clearInterval(t);
+  });
+
   async function load() {
     try {
       const v = await api.get<Video>(`/api/videos/${id}`);
@@ -302,14 +357,16 @@
     await save();
     if (saving !== 'saved') return toast("Not saved yet, so it can't be marked done");
     try {
-      const r = await api.put<{ next: string | null }>(`/api/videos/${id}/review`, { review: isDone ? 'done' : 'in_progress' });
+      const r = await api.put<{ next: string | null }>(`/api/videos/${id}/review`, {
+        review: isDone ? 'done' : 'in_progress', oldest_first: app.oldestFirst
+      });
       refresh();
       if (!isDone) {
         video!.review = 'in_progress';
         return;
       }
       toast(r.next ? 'Done. Here is the next one.' : 'Done. That was the last one!');
-      goto(r.next ? `/v/${r.next}` : '/');
+      goto(r.next ? `/v/${r.next}` : app.listUrl);
     } catch (e: any) {
       toast(e.message);
     }
@@ -352,7 +409,7 @@
 {:else}
   <div class="editor">
     <header>
-      <a class="back" href="/" aria-label="Back to the list">‹</a>
+      <a class="back" href={app.listUrl} aria-label="Back to the list">‹</a>
       <h1>{video.file_name}</h1>
       <span class={['small', saving === 'offline' ? 'err' : 'muted']} role="status">{saveText[saving]}</span>
       <details class="menu">
@@ -362,6 +419,7 @@
           <a href="/api/videos/{id}/export.vtt" download>Download captions (.vtt)</a>
           <a href="/api/videos/{id}/export.txt" download>Download text (.txt)</a>
           <a href="/api/videos/{id}/export.json" download>Download full record (.json)</a>
+          {#if !video.removed && cues.length}<button class="plain" onclick={findAgain}>Find speakers again</button>{/if}
           <button class="plain" onclick={revert}>Go back to the original text</button>
         </div>
       </details>
@@ -396,10 +454,17 @@
         <div class="banner" role="alert">This transcript was changed somewhere else, so changes here can't be saved.
           <button onclick={load}>Load the latest</button></div>
       {/if}
+      {#if finding && cues.length && !video.removed}<p class="muted small note">Finding speakers. They'll appear here by themselves.</p>
+      {:else if video.voices === 'failed'}<p class="muted small note">Couldn't find speakers: {video.voices_error}</p>{/if}
       {#each cues as cue, i}
+        {#if i === 0 || speakerOf(cue) !== speakerOf(cues[i - 1])}
+          <button class={['plain', 'who', { on: naming === i, none: !cue.speaker }]} aria-label="Speaker: {cue.speaker || 'none'}, from {clock(cue.start)}"
+            onclick={() => pickFor(i)}>{cue.speaker || (inUse.length ? 'No name' : 'Who is speaking?')}</button>
+        {/if}
         {#if i === editing}
           <div class="edit card" data-line={i}>
             <textarea bind:this={field} bind:value={draft} oninput={typed} onkeydown={editKey} rows="3" aria-label="Text at {clock(cue.start)}" enterkeyhint="done"></textarea>
+            <div class="time-row"><span>Who</span><button onclick={() => pickFor(i)}>{cue.speaker || 'Choose'}</button></div>
             {#each [['start', 'Start'], ['end', 'End']] as const as [edge, label]}
               <div class="time-row" role="group" aria-label={label}>
                 <span>{label}</span>
@@ -437,11 +502,13 @@
     </div>
 
     <footer>
-      {#if showTags}<TagBox {id} />{/if}
+      {#if naming >= 0 && cues[naming]}
+        {#key naming}<SpeakerBox {id} speaker={cues[naming].speaker ?? ''} {inUse} onpick={pick} />{/key}
+      {:else if showTags}<TagBox {id} />{/if}
       <div class="bar">
         <button onclick={undo} disabled={!history.length}>Undo</button>
         <button onclick={addLine}>Add line</button>
-        {#if !video.removed}<button aria-expanded={showTags} onclick={() => (showTags = !showTags)}>Tags</button>{/if}
+        {#if !video.removed}<button aria-expanded={showTags} onclick={() => { naming = -1; showTags = !showTags; }}>Tags</button>{/if}
         <span class="spacer"></span>
         {#if video.review === 'done'}
           <button onclick={() => setDone(false)}>Reopen</button>
@@ -471,6 +538,10 @@
   .controls { display: flex; justify-content: center; gap: .5rem; padding: .5rem; border-bottom: 1px solid var(--border); }
   .controls button { min-width: 78px; padding: 0 .8rem; }
   .lines { overflow-y: auto; padding: .5rem; overscroll-behavior: contain; }
+  .note { margin: .3rem .5rem; }
+  .who { min-height: 40px; padding: 0 .5rem; margin-top: .3rem; font-weight: 600; color: var(--primary); border-radius: 10px; max-width: 100%; white-space: normal; text-align: left; overflow-wrap: anywhere; }
+  .who.none { color: var(--muted); font-weight: 400; }
+  .who.on { background: var(--primary-soft); }
   .line { display: flex; border-radius: 10px; }
   .line.active { background: var(--primary-soft); }
   .words { flex: 1; min-width: 0; justify-content: start; align-items: baseline; text-align: left; white-space: normal; gap: .7rem; padding: .6rem .5rem; border-radius: 10px; line-height: 1.45; }

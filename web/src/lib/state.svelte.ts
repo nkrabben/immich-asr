@@ -1,6 +1,19 @@
-import { api, type Status } from './api';
+import { api, type Status, type Summary } from './api';
 
-export const app = $state<{ status: Status | null; toast: string }>({ status: null, toast: '' });
+export const app = $state<{ status: Status | null; toast: string; oldestFirst: boolean; listUrl: string }>({
+  status: null,
+  toast: '',
+  oldestFirst: localStorage.getItem('order') === 'oldest',
+  listUrl: '/' // where "back" from a video goes
+});
+
+export function setOrder(oldestFirst: boolean) {
+  app.oldestFirst = oldestFirst;
+  localStorage.setItem('order', oldestFirst ? 'oldest' : 'newest');
+}
+
+/** The list as it was left, to come back to the same place in it. */
+export const lastList = { key: '', videos: [] as Summary[], more: false, scroll: 0 };
 
 export async function refresh() {
   try {

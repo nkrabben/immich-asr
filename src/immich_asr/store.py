@@ -1,11 +1,13 @@
 """SQLite storage.
 
 `transcripts` holds what the model produced and is never updated. Corrections
-go to `revisions`, dated; the newest revision is the current text.
+go to `revisions`, dated; the newest revision is the current text. `voices`
+holds who seemed to be speaking when.
 
 A line ("cue") is {"start", "end", "text", "words"}. `words` is a compact
 [start, end, confidence] per space-separated word of the text, or empty when an
-edit changed the number of words and they no longer line up.
+edit changed the number of words and they no longer line up. "speaker" is there
+once someone has saved the line; until then it is worked out from `voices`.
 """
 
 from __future__ import annotations
@@ -49,8 +51,15 @@ CREATE TABLE IF NOT EXISTS revisions (
     video_id TEXT NOT NULL REFERENCES videos(id),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    kind TEXT NOT NULL,                         -- edit, revert
+    kind TEXT NOT NULL,                         -- edit, revert, speakers
     cues TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS voices (
+    id INTEGER PRIMARY KEY,
+    video_id TEXT NOT NULL REFERENCES videos(id),
+    created_at TEXT NOT NULL,
+    provenance TEXT NOT NULL,
+    turns TEXT NOT NULL                         -- [start, end, speaker number]
 );
 CREATE TABLE IF NOT EXISTS applied_tags (       -- what is on the video because of this app
     video_id TEXT NOT NULL,
@@ -70,10 +79,21 @@ CREATE TABLE IF NOT EXISTS tag_log (
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS transcripts_video ON transcripts(video_id);
 CREATE INDEX IF NOT EXISTS revisions_video ON revisions(video_id);
-CREATE VIRTUAL TABLE IF NOT EXISTS lines USING fts5(
-    text, video_id UNINDEXED, start UNINDEXED, tokenize = 'porter unicode61 remove_diacritics 2'
-);
+CREATE INDEX IF NOT EXISTS voices_video ON voices(video_id);
 """
+
+LINES = """CREATE VIRTUAL TABLE lines USING fts5(
+    text, video_id UNINDEXED, start UNINDEXED, speaker UNINDEXED, tokenize = 'porter unicode61 remove_diacritics 2'
+)"""
+
+# Added to `videos` after the first release.
+NEW_COLUMNS = {
+    "voices": "TEXT NOT NULL DEFAULT 'waiting'",  # finding speakers: waiting, working, done, failed
+    "voices_error": "TEXT",
+    "voices_attempts": "INTEGER NOT NULL DEFAULT 0",
+    "voices_count": "INTEGER",  # how many people, if someone said so
+}
+VOICES_DUE = "missing_since IS NULL AND state = 'ready' AND voices = 'waiting'"
 
 # Videos gone from Immich only show under "removed": they can't be played.
 VIEWS = {
@@ -106,6 +126,19 @@ class Store:
             c.execute("PRAGMA journal_mode = WAL")
         with self._connection() as c:
             c.executescript(SCHEMA)
+        self._upgrade()
+
+    def _upgrade(self) -> None:
+        with self.tx(write=True) as c:
+            have = {r["name"] for r in c.execute("PRAGMA table_info(videos)")}
+            for name, kind in NEW_COLUMNS.items():
+                if name not in have:
+                    c.execute(f"ALTER TABLE videos ADD COLUMN {name} {kind}")
+            if "speaker" not in {r["name"] for r in c.execute("PRAGMA table_info(lines)")}:
+                c.execute("DROP TABLE IF EXISTS lines")
+                c.execute(LINES)
+                for r in c.execute("SELECT id FROM videos").fetchall():
+                    _index(c, r["id"], _current(c, r["id"]))
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
@@ -190,6 +223,7 @@ class Store:
         """The worker died: blame the video it was on, so the rest can go on."""
         with self.tx(write=True) as c:
             c.execute("UPDATE videos SET state = 'failed', error = ? WHERE state = 'working'", (error,))
+            c.execute("UPDATE videos SET voices = 'failed', voices_error = ? WHERE voices = 'working'", (error,))
 
     def recover(self) -> None:
         """After a restart: resume what was interrupted, unless it keeps happening."""
@@ -199,6 +233,11 @@ class Store:
                 (f"Interrupted {MAX_ATTEMPTS} times", MAX_ATTEMPTS),
             )
             c.execute("UPDATE videos SET state = 'waiting' WHERE state = 'working'")
+            c.execute(
+                "UPDATE videos SET voices = 'failed', voices_error = ? WHERE voices = 'working' AND voices_attempts >= ?",
+                (f"Interrupted {MAX_ATTEMPTS} times", MAX_ATTEMPTS),
+            )
+            c.execute("UPDATE videos SET voices = 'waiting' WHERE voices = 'working'")
             # Emptied by an earlier version, which left them in review.
             c.execute(
                 """UPDATE videos SET state = 'no_speech' WHERE state = 'ready' AND '[]' =
@@ -227,20 +266,91 @@ class Store:
             )
             _index(c, video["id"], cues)
 
+    # ---- speakers ---------------------------------------------------------------
+
+    def claim_voices(self) -> sqlite3.Row | None:
+        with self.tx(write=True) as c:
+            return c.execute(
+                f"""UPDATE videos SET voices = 'working', voices_error = NULL, voices_attempts = voices_attempts + 1
+                    WHERE id = (SELECT id FROM videos WHERE {VOICES_DUE} ORDER BY taken_at DESC, id LIMIT 1)
+                    RETURNING *"""
+            ).fetchone()
+
+    def put_back_voices(self, video_id: str) -> None:
+        with self.tx(write=True) as c:
+            c.execute(
+                "UPDATE videos SET voices = 'waiting', voices_attempts = voices_attempts - 1 WHERE id = ?", (video_id,)
+            )
+
+    def finish_voices(self, video_id: str, turns: list, provenance: dict) -> None:
+        with self.tx(write=True) as c:
+            # If it was asked for again meanwhile, leave that request standing.
+            c.execute("UPDATE videos SET voices = 'done' WHERE id = ? AND voices = 'working'", (video_id,))
+            c.execute(
+                "INSERT INTO voices (video_id, created_at, provenance, turns) VALUES (?, ?, ?, ?)",
+                (video_id, now(), json.dumps(provenance), json.dumps(turns)),
+            )
+
+    def fail_voices(self, video_id: str, error: str) -> None:
+        with self.tx(write=True) as c:
+            c.execute("UPDATE videos SET voices = 'failed', voices_error = ? WHERE id = ?", (error[:500], video_id))
+
+    def find_voices_again(self, video_id: str, count: int | None, base_version: int) -> int:
+        """Drop the names on this video's lines and work them out anew."""
+        cues = [{k: v for k, v in cue.items() if k != "speaker"} for cue in self.cues(video_id)]
+        version = self._save(video_id, cues, base_version, "speakers")
+        with self.tx(write=True) as c:
+            c.execute("DELETE FROM voices WHERE video_id = ?", (video_id,))
+            c.execute(
+                "UPDATE videos SET voices = 'waiting', voices_attempts = 0, voices_error = NULL, voices_count = ? WHERE id = ?",
+                (count, video_id),
+            )
+        return version
+
+    def voices(self, video_id: str) -> dict | None:
+        with self.tx() as c:
+            r = _last(c, "voices", video_id)
+        return {**dict(r), "turns": json.loads(r["turns"]), "provenance": json.loads(r["provenance"])} if r else None
+
+    def voices_left(self) -> int:
+        with self.tx() as c:
+            return c.execute(f"SELECT count(*) FROM videos WHERE {VOICES_DUE}").fetchone()[0]
+
+    def speakers(self) -> list[str]:
+        """Everyone named so far, most lines first."""
+        with self.tx() as c:
+            rows = c.execute(
+                "SELECT speaker FROM lines WHERE speaker != '' AND speaker NOT GLOB 'Speaker [0-9]*'"
+                " GROUP BY speaker ORDER BY count(*) DESC, speaker"
+            )
+            return [r["speaker"] for r in rows]
+
     # ---- reading ----------------------------------------------------------------
 
     def video(self, video_id: str) -> sqlite3.Row | None:
         with self.tx() as c:
             return c.execute("SELECT * FROM videos WHERE id = ?", (video_id,)).fetchone()
 
-    def view(self, name: str, limit: int = 50, offset: int = 0) -> list[sqlite3.Row]:
-        # The one being worked on first, then newest.
+    def view(self, name: str, limit: int = 50, offset: int = 0, oldest_first: bool = False) -> list[sqlite3.Row]:
+        # By date, after the one being worked on.
+        way = "ASC" if oldest_first else "DESC"
         with self.tx() as c:
             return c.execute(
                 f"SELECT * FROM videos WHERE {VIEWS[name]}"
-                " ORDER BY state = 'working' DESC, taken_at DESC, id LIMIT ? OFFSET ?",
+                f" ORDER BY state = 'working' DESC, taken_at {way}, id {way} LIMIT ? OFFSET ?",
                 (limit, offset),
             ).fetchall()
+
+    def next_to_review(self, video: sqlite3.Row, oldest_first: bool) -> str | None:
+        """The one after this in the list, starting over at the top after the last."""
+        compare, way = (">", "ASC") if oldest_first else ("<", "DESC")
+        with self.tx() as c:
+            r = c.execute(
+                f"""SELECT id FROM videos WHERE missing_since IS NULL AND state = 'ready' AND review != 'done' AND id != ?
+                    ORDER BY (taken_at, id) {compare} (?, ?) DESC, taken_at {way}, id {way} LIMIT 1""",
+                (video["id"], video["taken_at"], video["id"]),
+            ).fetchone()
+        return r and r["id"]
 
     def counts(self) -> dict[str, int]:
         with self.tx() as c:
@@ -249,6 +359,10 @@ class Store:
     def working(self) -> sqlite3.Row | None:
         with self.tx() as c:
             return c.execute("SELECT * FROM videos WHERE state = 'working'").fetchone()
+
+    def finding_voices(self) -> sqlite3.Row | None:
+        with self.tx() as c:
+            return c.execute("SELECT * FROM videos WHERE voices = 'working'").fetchone()
 
     def seconds_left(self) -> float | None:
         """Time to finish the queue at the speed so far."""
@@ -259,29 +373,31 @@ class Store:
 
     def original(self, video_id: str) -> dict | None:
         with self.tx() as c:
-            r = c.execute("SELECT * FROM transcripts WHERE video_id = ? ORDER BY id DESC LIMIT 1", (video_id,)).fetchone()
+            r = _last(c, "transcripts", video_id)
         return {**dict(r), "cues": json.loads(r["cues"]), "provenance": json.loads(r["provenance"])} if r else None
 
     def revision(self, video_id: str) -> dict | None:
         with self.tx() as c:
-            r = _last_revision(c, video_id)
+            r = _last(c, "revisions", video_id)
         return {**dict(r), "cues": json.loads(r["cues"])} if r else None
 
     def cues(self, video_id: str) -> list[dict]:
-        current = self.revision(video_id) or self.original(video_id)
-        return current["cues"] if current else []
+        with self.tx() as c:
+            return _current(c, video_id)
 
-    def search(self, query: str, limit: int = 100) -> list[sqlite3.Row]:
+    def search(self, query: str, speaker: str = "", limit: int = 100) -> list[sqlite3.Row]:
+        """Lines with all the words, or by the speaker, or both."""
         # Quoted, so FTS operators in the query are plain words. The last one may be half typed.
         terms = ['"' + t.replace('"', '""') + '"' for t in query.split() if any(ch.isalnum() for ch in t)]
-        if not terms:
+        if not terms and not speaker:
             return []
+        marked, match = ("highlight(lines, 0, char(2), char(3))", "lines MATCH ?") if terms else ("l.text", "? = ''")
         with self.tx() as c:
             return c.execute(
-                """SELECT v.*, l.start, highlight(lines, 0, char(2), char(3)) AS marked
-                   FROM lines l JOIN videos v ON v.id = l.video_id
-                   WHERE lines MATCH ? ORDER BY v.taken_at DESC, v.id, l.start LIMIT ?""",
-                (" ".join(terms) + "*", limit),
+                f"""SELECT v.*, l.start, l.speaker, {marked} AS marked
+                    FROM lines l JOIN videos v ON v.id = l.video_id
+                    WHERE {match} AND (? = '' OR l.speaker = ?) ORDER BY v.taken_at DESC, v.id, l.start LIMIT ?""",
+                (" ".join(terms) + "*" if terms else "", speaker, speaker, limit),
             ).fetchall()
 
     # ---- proofreading -----------------------------------------------------------
@@ -300,7 +416,7 @@ class Store:
             v = c.execute("SELECT * FROM videos WHERE id = ?", (video_id,)).fetchone()
             if v["version"] != base_version:
                 raise Conflict
-            last = _last_revision(c, video_id)
+            last = _last(c, "revisions", video_id)
             recent = last and datetime.fromisoformat(stamp) - datetime.fromisoformat(last["created_at"]) < SAME_EDIT
             if recent and last["kind"] == kind == "edit":
                 c.execute("UPDATE revisions SET cues = ?, updated_at = ? WHERE id = ?", (_dump(cues), stamp, last["id"]))
@@ -329,10 +445,26 @@ def _dump(cues: list[dict]) -> str:
     return json.dumps(cues, ensure_ascii=False, separators=(",", ":"))
 
 
-def _last_revision(c: sqlite3.Connection, video_id: str) -> Any:
-    return c.execute("SELECT * FROM revisions WHERE video_id = ? ORDER BY id DESC LIMIT 1", (video_id,)).fetchone()
+def _last(c: sqlite3.Connection, table: str, video_id: str) -> Any:
+    return c.execute(f"SELECT * FROM {table} WHERE video_id = ? ORDER BY id DESC LIMIT 1", (video_id,)).fetchone()
+
+
+def _current(c: sqlite3.Connection, video_id: str) -> list[dict]:
+    row = _last(c, "revisions", video_id) or _last(c, "transcripts", video_id)
+    cues = json.loads(row["cues"]) if row else []
+    voices = _last(c, "voices", video_id)
+    turns = json.loads(voices["turns"]) if voices else []
+    for cue in cues:
+        if turns and "speaker" not in cue:
+            overlap = [min(cue["end"], end) - max(cue["start"], start) for start, end, _ in turns]
+            best = max(range(len(turns)), key=overlap.__getitem__)
+            cue["speaker"] = f"Speaker {turns[best][2]}" if overlap[best] > 0 else ""
+    return cues
 
 
 def _index(c: sqlite3.Connection, video_id: str, cues: list[dict]) -> None:
     c.execute("DELETE FROM lines WHERE video_id = ?", (video_id,))
-    c.executemany("INSERT INTO lines (text, video_id, start) VALUES (?, ?, ?)", [(q["text"], video_id, q["start"]) for q in cues])
+    c.executemany(
+        "INSERT INTO lines (text, video_id, start, speaker) VALUES (?, ?, ?, ?)",
+        [(q["text"], video_id, q["start"], q.get("speaker", "")) for q in cues],
+    )

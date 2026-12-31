@@ -42,12 +42,13 @@ export interface Summary {
   id: string; file_name: string; taken_at: string; duration: number; error: string | null; review: Review;
   state: 'waiting' | 'working' | 'ready' | 'no_speech' | 'failed'; removed: boolean;
 }
-export interface Cue { start: number; end: number; text: string; words: [number, number, number][] }
+export interface Cue { start: number; end: number; text: string; words: [number, number, number][]; speaker?: string }
 export interface Video extends Summary {
   version: number; cues: Cue[]; corrected: boolean; immich_url: string;
+  voices: 'waiting' | 'working' | 'done' | 'failed'; voices_error: string | null;
 }
 export interface Status {
-  counts: Record<string, number>; working: string | null; loading: boolean; seconds_left: number | null;
+  counts: Record<string, number>; working: string | null; finding_voices: string | null; voices_left: number; loading: boolean; seconds_left: number | null;
   last_scan: string | null; next_scan: string; tag_mode: TagMode; problems: string[];
 }
 
@@ -64,7 +65,9 @@ export function precise(seconds: number, digits = 2): string {
 }
 
 /** Immich's local time carries a "Z" it doesn't mean, so read it as UTC to show it unshifted. */
-export function day(iso: string): string {
+function local(iso: string, format: Intl.DateTimeFormatOptions): string {
   const d = new Date(iso);
-  return isNaN(+d) ? '' : d.toLocaleDateString(undefined, { timeZone: 'UTC', dateStyle: 'medium' });
+  return isNaN(+d) ? '' : d.toLocaleString(undefined, { timeZone: 'UTC', ...format });
 }
+export const taken = (iso: string) => local(iso, { dateStyle: 'medium', timeStyle: 'short' });
+export const month = (iso: string) => local(iso, { month: 'long', year: 'numeric' });

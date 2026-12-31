@@ -54,12 +54,14 @@ def summary(v: sqlite3.Row) -> dict:
 
 @router.get("/status")
 def status(svc: Svc) -> dict:
-    working = svc.store.working()
+    working, voices = svc.store.working(), svc.store.finding_voices()
     problems = [svc.scan_error, svc.store.settings().get("worker_error"), svc.tag_error]
     return {
         "counts": svc.store.counts(),
         "working": working and working["file_name"],
-        "loading": svc.transcribing and not working,
+        "finding_voices": voices and voices["file_name"],
+        "voices_left": svc.store.voices_left(),
+        "loading": svc.transcribing and not working and not voices,
         "seconds_left": svc.store.seconds_left(),
         "last_scan": svc.last_scan,
         "next_scan": svc.next_scan,
@@ -75,19 +77,27 @@ def scan(svc: Svc) -> dict:
 
 
 @router.get("/videos")
-def videos(svc: Svc, view: str = "to_review", offset: int = 0) -> dict:
+def videos(svc: Svc, view: str = "to_review", offset: int = 0, limit: int = PAGE, oldest_first: bool = False) -> dict:
     if view not in VIEWS:
         raise HTTPException(400, "Unknown view")
-    rows = svc.store.view(view, PAGE + 1, offset)
-    return {"videos": [summary(v) for v in rows[:PAGE]], "more": len(rows) > PAGE}
+    limit = min(max(limit, 1), 5000)
+    rows = svc.store.view(view, limit + 1, offset, oldest_first)
+    return {"videos": [summary(v) for v in rows[:limit]], "more": len(rows) > limit}
 
 
 @router.get("/search")
-def search(svc: Svc, q: str = "") -> list[dict]:
+def search(svc: Svc, q: str = "", speaker: str = "") -> list[dict]:
     found: dict[str, dict] = {}
-    for r in svc.store.search(q):
-        found.setdefault(r["id"], {**summary(r), "lines": []})["lines"].append({"start": r["start"], "text": r["marked"]})
+    for r in svc.store.search(q, speaker):
+        found.setdefault(r["id"], {**summary(r), "lines": []})["lines"].append(
+            {"start": r["start"], "text": r["marked"], "speaker": r["speaker"]}
+        )
     return list(found.values())
+
+
+@router.get("/speakers")
+def speakers(svc: Svc) -> list[str]:
+    return svc.store.speakers()
 
 
 @router.post("/retry")
@@ -105,6 +115,7 @@ class CueIn(BaseModel):
     end: float = Field(ge=0, allow_inf_nan=False)
     text: str = Field(max_length=2000)
     words: list[tuple[float, float, float]] = []
+    speaker: str | None = Field(None, max_length=100)  # None: not decided, so worked out from the voices
 
     @model_validator(mode="after")
     def tidy(self) -> CueIn:
@@ -112,6 +123,8 @@ class CueIn(BaseModel):
         if len(self.words) != len(self.text.split()):
             self.words = []
         self.end = max(self.end, self.start)
+        if self.speaker is not None:
+            self.speaker = " ".join(self.speaker.split())
         return self
 
 
@@ -126,6 +139,11 @@ class Version(BaseModel):
 
 class Review(BaseModel):
     review: Literal["unreviewed", "in_progress", "done"]
+    oldest_first: bool = False  # the order of the list they came from
+
+
+class FindVoices(Version):
+    count: int | None = Field(None, ge=1, le=20)
 
 
 @router.get("/videos/{video_id}")
@@ -135,6 +153,8 @@ def video(v: Video, svc: Svc) -> dict:
         "version": v["version"],
         "cues": svc.store.cues(v["id"]),
         "corrected": svc.store.revision(v["id"]) is not None,
+        "voices": v["voices"],
+        "voices_error": v["voices_error"],
         "immich_url": f"{svc.cfg.public_url}/photos/{v['id']}",
     }
 
@@ -143,7 +163,7 @@ def video(v: Video, svc: Svc) -> dict:
 def save(v: Video, body: Save, svc: Svc) -> dict:
     if v["state"] not in ("ready", "no_speech"):
         raise HTTPException(409, "This video hasn't been transcribed yet")
-    cues = sorted((c.model_dump() for c in body.cues if c.text), key=lambda c: c["start"])
+    cues = sorted((c.model_dump(exclude_none=True) for c in body.cues if c.text), key=lambda c: c["start"])
     return {"version": svc.store.save(v["id"], cues, body.version)}
 
 
@@ -157,8 +177,19 @@ def review(v: Video, body: Review, svc: Svc) -> dict:
     """Also says which video to go to next."""
     svc.store.set_review(v["id"], body.review)
     svc.tags_soon()
-    upcoming = svc.store.view("in_progress", 2) + svc.store.view("to_review", 2)
-    return {"next": next((n["id"] for n in upcoming if n["id"] != v["id"]), None)}
+    return {"next": svc.store.next_to_review(v, body.oldest_first)}
+
+
+@router.post("/videos/{video_id}/voices")
+def find_voices(v: Video, body: FindVoices, svc: Svc) -> dict:
+    return {"version": svc.store.find_voices_again(v["id"], body.count, body.version)}
+
+
+@router.get("/videos/{video_id}/people")
+def people(v: Video, svc: Svc) -> dict:
+    """Names to offer: who Immich sees in this video, then others named before."""
+    here = list(dict.fromkeys(svc.api.people(v["id"]))) if not v["missing_since"] else []
+    return {"here": here, "others": [n for n in svc.store.speakers() if n not in here]}
 
 
 @router.post("/videos/{video_id}/retry")

@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
-  import { clock, day, type Summary } from './api';
+  import { clock, taken, type Summary } from './api';
 
   let { video, children }: { video: Summary; children?: Snippet } = $props();
   const open = $derived(video.state === 'ready' || video.state === 'no_speech');
@@ -10,7 +10,7 @@
   <img src="/api/videos/{video.id}/thumb" alt="" loading="lazy" onerror={(e) => ((e.currentTarget as HTMLElement).style.visibility = 'hidden')} />
   <span class="about">
     <b>{video.file_name}</b>
-    <span class="muted small">{day(video.taken_at)} · {clock(video.duration)}{video.state === 'working' ? ' · transcribing now' : ''}</span>
+    <span class="small">{taken(video.taken_at)} <span class="muted">· {clock(video.duration)}{video.state === 'working' ? ' · transcribing now' : ''}</span></span>
     {#if video.error}<span class={['small', video.state === 'failed' ? 'err' : 'muted']}>{video.error}</span>{/if}
   </span>
 {/snippet}

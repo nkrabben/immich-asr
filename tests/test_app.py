@@ -2,20 +2,22 @@ import io
 import json
 import zipfile
 
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
 from immich_asr import config, worker
 from immich_asr.immich_api import ImmichAPI
 from immich_asr.service import Service
-from immich_asr.store import Conflict
+from immich_asr.speakers import find_turns, group
+from immich_asr.store import Conflict, Store
 from immich_asr.transcribe import Cue, Word
 from immich_asr.web import create_app
 from tests.fake_immich import KEY, FakeImmich
 from tests.test_immich_asr import make_video
 
 WORDS = [("Happy", 1, 1.4, 0.9), ("birthday,", 1.4, 2, 0.95), ("Grandma!", 2, 2.6, 0.3)]
-CUES = [Cue(tuple(Word(*w) for w in WORDS)), Cue((Word("Thanks.", 4, 4.5, 0.99),))]
+CUES = [Cue(tuple(Word(*w) for w in WORDS)), Cue((Word("Thanks.", 3.4, 4.8, 0.99),))]
 
 
 class Finished:
@@ -48,7 +50,7 @@ def web(svc, tmp_path):
 
 @pytest.fixture
 def clip(tmp_path):
-    make_video(tmp_path / "clip.mp4")
+    make_video(tmp_path / "clip.mp4", seconds=5)
     return (tmp_path / "clip.mp4").read_bytes()
 
 
@@ -228,7 +230,7 @@ def test_done_leads_to_the_next_video(svc, fake, clip, web):
 
 def test_search_finds_word_forms_and_corrections(svc, fake, clip, web):
     v = ready(svc, fake, clip)
-    assert web.get("/api/search?q=birthdays").json()[0]["lines"] == [{"start": 1, "text": "Happy \x02birthday\x03, Grandma!"}]
+    assert web.get("/api/search?q=birthdays").json()[0]["lines"] == [{"start": 1, "text": "Happy \x02birthday\x03, Grandma!", "speaker": ""}]
     assert web.get("/api/search?q=gran").json()  # half typed
     svc.store.save(v, [{"start": 0, "end": 1, "text": "Tractor", "words": []}], svc.store.video(v)["version"])
     assert not web.get("/api/search?q=birthday").json() and web.get("/api/search?q=tractor").json()
@@ -407,3 +409,124 @@ def test_the_key_is_never_shown_or_sent_elsewhere(svc, web):
     assert r.status_code == 502 and svc.cfg.immich_api_key == KEY
     r = web.put("/api/settings/connection", json={"immich_url": "http://other", "immich_api_key": KEY})
     assert r.json() == {"version": "4.0.1"} and svc.cfg.immich_url == "http://other"
+
+
+# ---- speakers ------------------------------------------------------------------
+
+
+def voice_of(piece):
+    """A fake voice print: the loudness picks the voice."""
+    return np.eye(3)[int(np.abs(piece).max() * 10)]
+
+
+def voices(svc, turn_of=lambda n: n % 2 + 1):
+    """Run the speaker step with voices taking turns, line by line."""
+    api, n = ImmichAPI(svc.cfg.immich_url, KEY, client=svc.client, backoff=0), iter(range(1000))
+    return worker.run_voices(svc.store, api, lambda piece: np.eye(9)[turn_of(next(n))], {"model": "voice"})
+
+
+def speakers_of(web, v) -> list:
+    return [c.get("speaker") for c in web.get(f"/api/videos/{v}").json()["cues"]]
+
+
+def test_grouping():
+    a, b = np.array([1.0, 0, 0]), np.array([0, 1.0, 0])
+    near_a = np.array([0.8, 0.6, 0])
+    prints, long = np.array([a, b, a, near_a, b]), np.array([2, 2, 2, 0.4, 2])
+    assert group(prints, long, None) == [0, 1, 0, 0, 1]
+    assert group(prints, long, 1) == [0] * 5
+    assert len(set(group(prints, long, 3))) == 3
+    assert len(set(group(prints[:2], np.array([0.3, 0.3]), 5))) == 2  # fewer lines than people
+
+
+def test_turns_are_numbered_by_who_speaks_first():
+    audio = np.concatenate([np.full(32000, level, np.float32) for level in (0.2, 0.1, 0.2)])
+    cues = [{"start": i * 2, "end": i * 2 + 2} for i in range(4)]  # the last is past the end
+    assert find_turns(audio, cues, voice_of) == [[0, 2, 1], [2, 4, 2], [4, 6, 1]]
+
+
+def test_speakers_show_up_without_touching_the_text(svc, fake, clip, web):
+    v = ready(svc, fake, clip)
+    before = web.get(f"/api/videos/{v}").json()
+    assert before["voices"] == "waiting" and speakers_of(web, v) == [None, None]
+    assert voices(svc) == 0
+    after = web.get(f"/api/videos/{v}").json()
+    assert after["voices"] == "done" and speakers_of(web, v) == ["Speaker 1", "Speaker 2"]
+    assert after["version"] == before["version"] and after["review"] == "unreviewed" and not after["corrected"]
+    assert "speaker" not in svc.store.original(v)["cues"][0]
+
+
+def test_names_are_saved_searched_and_exported(svc, fake, clip, web):
+    v = ready(svc, fake, clip)
+    voices(svc)
+    got = web.get(f"/api/videos/{v}").json()
+    got["cues"][0]["speaker"] = " Ann <3 "
+    got["cues"][1]["speaker"] = ""
+    web.put(f"/api/videos/{v}/transcript", json={"version": got["version"], "cues": got["cues"]})
+    assert speakers_of(web, v) == ["Ann <3", ""]  # "" is a decision too: nobody
+    assert web.get("/api/speakers").json() == ["Ann <3"]
+    assert web.get("/api/search", params={"speaker": "Ann <3"}).json()[0]["lines"][0]["text"].startswith("Happy")
+    assert web.get("/api/search", params={"speaker": "Ann <3", "q": "thanks"}).json() == []
+    assert "<v Ann &lt;3>Happy birthday" in web.get(f"/api/videos/{v}/export.vtt").text
+    assert web.get(f"/api/videos/{v}/export.txt").text == "Ann <3:\nHappy birthday, Grandma!\n\nThanks.\n"
+    record = json.loads(web.get(f"/api/videos/{v}/export.json").text)
+    assert record["voices"]["provenance"]["model"] == "voice" and len(record["voices"]["turns"]) == 2
+
+
+def test_finding_speakers_again_with_a_number(svc, fake, clip, web):
+    v = ready(svc, fake, clip)
+    voices(svc)
+    version = web.get(f"/api/videos/{v}").json()["version"]
+    assert web.post(f"/api/videos/{v}/voices", json={"version": version + 5, "count": 1}).status_code == 409
+    assert web.post(f"/api/videos/{v}/voices", json={"version": version, "count": 1}).status_code == 200
+    assert speakers_of(web, v) == [None, None] and svc.store.voices_left() == 1
+    voices(svc)
+    assert speakers_of(web, v) == ["Speaker 1", "Speaker 1"]
+
+
+def test_names_come_from_the_people_immich_sees(svc, fake, clip, web):
+    v, other = ready(svc, fake, clip), ready(svc, fake, clip, "b.mp4")
+    fake.videos[v]["people"] = [{"name": "Ann"}, {"name": ""}, {"name": "Bob", "isHidden": True}, {"name": "Ann"}]
+    for name in ("Zed", "Ann", "Speaker 2"):
+        svc.store.save(other, [{"start": 1, "end": 2, "text": "x", "words": [], "speaker": name}], svc.store.video(other)["version"])
+        if name == "Zed":
+            assert web.get(f"/api/videos/{v}/people").json() == {"here": ["Ann"], "others": ["Zed"]}
+    assert web.get("/api/speakers").json() == []  # "Speaker 2" is not a name
+
+
+def test_new_videos_go_before_finding_speakers(svc, fake, clip):
+    ready(svc, fake, clip)
+    fake.add("new.mp4", clip)
+    svc._scan()
+    assert voices(svc) == 0 and svc.store.voices_left() == 1  # stopped for the new one
+    work(svc)
+    fake.down = True
+    assert voices(svc) == worker.IMMICH_DOWN and svc.store.voices_left() == 2
+
+
+def test_a_database_from_before_speakers_is_upgraded(svc, fake, clip, web):
+    v = ready(svc, fake, clip)
+    svc.store.save(v, [{"start": 0, "end": 1, "text": "Tractor", "words": []}], svc.store.video(v)["version"])
+    with svc.store.tx(write=True) as c:
+        for column in ("voices", "voices_error", "voices_attempts", "voices_count"):
+            c.execute(f"ALTER TABLE videos DROP COLUMN {column}")
+        c.execute("DROP TABLE voices")
+        c.execute("DROP TABLE lines")
+        c.execute("CREATE VIRTUAL TABLE lines USING fts5(text, video_id UNINDEXED, start UNINDEXED)")
+    store = Store(svc.store.path)
+    assert store.voices_left() == 1 and store.search("tractors") and store.cues(v)[0]["text"] == "Tractor"
+    Store(svc.store.path)  # and again does nothing
+
+
+# ---- order ---------------------------------------------------------------------
+
+
+def test_order_and_paging(svc, fake, clip, web):
+    ids = [ready(svc, fake, clip, f"{n}.mp4", taken=f"2024-01-0{n}T00:00:00Z") for n in (2, 1, 3)]
+    listed = lambda **kw: [x["file_name"][0] for x in web.get("/api/videos", params=kw).json()["videos"]]  # noqa: E731
+    assert listed() == ["3", "2", "1"] and listed(oldest_first=True) == ["1", "2", "3"]
+    assert listed(limit=2) == ["3", "2"] and listed(limit=2, offset=2) == ["1"]
+    two, one, three = ids
+    after = lambda v, oldest: svc.store.next_to_review(svc.store.video(v), oldest)  # noqa: E731
+    assert (after(two, False), after(one, False)) == (one, three)  # after the last, back to the top
+    assert (after(two, True), after(three, True)) == (three, one)

@@ -119,13 +119,13 @@ class Service:
                 self._hold = True
             elif code != 0:
                 log.error("worker stopped with code %s", code)
-                if not self.store.working():
+                if not self.store.working() and not self.store.finding_voices():
                     self._hold = True  # died before it took a video, so it would only do so again
                     self.store.set(worker_error=f"Transcription stopped unexpectedly (code {code}); see the log")
                 self.store.fail_working(
                     "Ran out of memory (raise ASR_MEMORY)" if code == -9 else f"Transcription crashed (code {code})"
                 )
-        if not self._hold and self.cfg.immich_api_key and self.store.counts()["waiting"]:
+        if not self._hold and self.cfg.immich_api_key and (self.store.counts()["waiting"] or self.store.voices_left()):
             self._proc = self._start_worker()
 
     def _sync_tags(self) -> None:

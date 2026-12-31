@@ -38,16 +38,28 @@ def main() -> int:
     be_nice()
     store = Store(config.load().data_dir / "asr.db")
     cfg = config.load().with_overrides(store.settings())
-    from .transcribe import Transcriber  # slow import
-
+    api = ImmichAPI(cfg.immich_url, cfg.immich_api_key)
     try:
-        transcriber = Transcriber(cfg.model, cfg.threads)
-    except Exception as e:
-        log.exception("could not load the model")
+        # Slow imports, and one model at a time to save memory.
+        if store.counts()["waiting"]:
+            from .transcribe import Transcriber
+
+            transcriber = Transcriber(cfg.model, cfg.threads)
+            if code := run(store, api, transcriber, transcriber.provenance):
+                return code
+            del transcriber
+        if store.voices_left():
+            from .speakers import VoicePrinter
+
+            printer = VoicePrinter(cfg.threads)
+            if code := run_voices(store, api, printer, printer.provenance):
+                return code
+    except Exception as e:  # a video's own problems are handled below, so this is a model
+        log.exception("could not load a model")
         store.set(worker_error=f"Could not load the speech model: {str(e)[:300]}")
         return MODEL_ERROR
     store.set(worker_error=None)
-    return run(store, ImmichAPI(cfg.immich_url, cfg.immich_api_key), transcriber, transcriber.provenance)
+    return 0
 
 
 def run(store: Store, api: ImmichAPI, transcribe: Callable[[np.ndarray], list], provenance: dict) -> int:
@@ -80,3 +92,28 @@ def run(store: Store, api: ImmichAPI, transcribe: Callable[[np.ndarray], list], 
         )
     return 0
 
+
+
+def run_voices(store: Store, api: ImmichAPI, voice_print: Callable[[np.ndarray], np.ndarray], provenance: dict) -> int:
+    from .audio import read_audio
+    from .speakers import find_turns
+
+    # New videos go first: stop when there are any, and the app starts a new worker.
+    while not store.counts()["waiting"] and (video := store.claim_voices()):
+        log.info("finding speakers in %s", video["id"])
+        try:
+            with tempfile.TemporaryDirectory(prefix="immich-asr-") as tmp:
+                path = Path(tmp) / "video"
+                api.download(video["id"], path)
+                audio = read_audio(path)
+            turns = [] if audio is None else find_turns(audio, store.cues(video["id"]), voice_print, video["voices_count"])
+        except ImmichDown as e:
+            log.warning("Immich is unreachable, stopping for now: %s", e)
+            store.put_back_voices(video["id"])
+            return IMMICH_DOWN
+        except Exception as e:
+            log.exception("finding speakers failed: %s", video["id"])
+            store.fail_voices(video["id"], str(e) or type(e).__name__)
+            continue
+        store.finish_voices(video["id"], turns, {**provenance, "asked_for": video["voices_count"]})
+    return 0

@@ -11,8 +11,8 @@ proofread and search the transcripts. English only by default.
   switch them on.
 - **State:** SQLite in the `asr-data` volume (`/data/asr.db`). Back this up: your
   corrections exist nowhere else.
-- **Network:** the model is downloaded once from Hugging Face (about 650 MB, kept
-  in the `asr-models` volume). Audio and transcripts never leave the host.
+- **Network:** the model is downloaded once from Hugging Face (about 650 MB, plus 30 MB
+  for speakers, kept in the `asr-models` volume). Audio and transcripts never leave the host.
 
 ## Setup
 
@@ -54,6 +54,8 @@ The Immich addresses and key can also be changed in Settings, which wins over
   or to where the video is now. Times are kept to a hundredth of a second.
 - The bin deletes a line, and Undo brings it back. A video with every line deleted
   counts as no speech.
+- Tap a speaker's name to change it, for one line, from there on, or for all their
+  lines. Outlined names are people Immich recognised in the video.
 - Dotted words are ones the model was unsure of. It can also be wrong and sure.
 - Everything saves by itself. **Done** marks the video proofread and opens the next.
 - The model's own text is never changed. Corrections are stored separately, with
@@ -63,6 +65,17 @@ The Immich addresses and key can also be changed in Settings, which wins over
 Export one video from its ⋯ menu, or everything from Settings: `.vtt`, `.txt`,
 and `.json` with the original text, the corrections, word timings, exact model
 version, and Immich's checksum of the original.
+
+## Speakers
+
+After transcribing, the app compares the voice of each line and groups the ones that
+sound alike as "Speaker 1", "Speaker 2" and so on, for you to name. If it finds too
+many or too few, use "Find speakers again" in the ⋯ menu and say how many there are.
+
+It works best with clear speech and lines of more than a second. Expect mistakes with
+wind, music, people talking over each other, and voices that are much alike. Speakers
+aren't recognised from one video to the next, and voice prints are never stored.
+Search can be limited to one person, and exports include the names.
 
 ## Tags
 
@@ -105,16 +118,16 @@ Every hour the app lists Immich's videos and starts a separate worker process if
 any are new. Immich's playable version is downloaded to a temporary folder and
 deleted afterwards. Silero VAD finds the speech, NVIDIA Parakeet (int8, through
 [onnx-asr](https://github.com/istupakov/onnx-asr)) transcribes it, and words are
-grouped into caption-sized lines. When the queue is empty the worker exits, which
+grouped into caption-sized lines. A 3D-Speaker model (CAM++) then compares voices. When the queue is empty the worker exits, which
 gives its memory back. Model versions are pinned to exact commits.
 
 ## Limitations
 
-- Speakers aren't identified.
 - Hidden, trashed and locked videos are skipped.
 - A video that changes in Immich after it was transcribed isn't transcribed again.
 - Immich routes and fields were checked against its API spec for 3.4.1 and 4.0.
-- The models have their own licenses: Parakeet is CC BY 4.0, Silero VAD is MIT.
+- The models have their own licenses: Parakeet is CC BY 4.0, Silero VAD
+  is MIT, and 3D-Speaker is Apache 2.0.
 
 ## Development
 

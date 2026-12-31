@@ -9,6 +9,7 @@ dependencies = [
     "fastapi>=0.168",
     "httpx>=0.29",
     "itsdangerous>=2.2",
+    "kaldi-native-fbank>=1.24.0",
     "numpy>=2.5",
     "onnx-asr[cpu,hub]>=0.13,<0.14",
     "uvicorn[standard]>=0.58",

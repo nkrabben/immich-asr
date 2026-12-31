@@ -76,7 +76,7 @@ class FakeImmich:
             if v not in self.videos:
                 return httpx.Response(404, json={"message": "Not found"})
             if rest is None:
-                return httpx.Response(200, json={**self.videos[v], "tags": [self._tag(n) for n in self.tags_on(v)]})
+                return httpx.Response(200, json={"people": [], **self.videos[v], "tags": [self._tag(n) for n in self.tags_on(v)]})
             if rest == "/thumbnail":
                 svg = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 9"><rect width="16" height="9" fill="#678"/></svg>'
                 return httpx.Response(200, content=svg, headers={"content-type": "image/svg+xml"})

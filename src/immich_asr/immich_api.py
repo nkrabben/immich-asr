@@ -135,6 +135,11 @@ class ImmichAPI:
     def asset_tags(self, asset_id: str) -> dict[str, str]:
         return {t["value"]: t["id"] for t in self._json("GET", f"/api/assets/{asset_id}").get("tags") or []}
 
+    def people(self, asset_id: str) -> list[str]:
+        """Names of the people Immich recognised in a video."""
+        found = self._json("GET", f"/api/assets/{asset_id}").get("people") or []
+        return [p["name"] for p in found if p.get("name") and not p.get("isHidden")]
+
     def upsert_tag(self, path: str) -> str:
         """Find or create a tag by its full path, with its parents. Returns the id."""
         found = self._json("PUT", "/api/tags", json={"tags": [path]})

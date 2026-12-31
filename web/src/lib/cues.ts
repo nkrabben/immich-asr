@@ -49,8 +49,8 @@ export function split(cues: Cue[], i: number, at: number): Cue[] {
   const heard = (t: number) => clamp(t, cue.start, cue.end); // the line's times may have been moved since
   return cues.toSpliced(
     i, 1,
-    { start: cue.start, end: timed ? heard(cue.words[n - 1][1]) : middle, text: left.join(' '), words: timed ? cue.words.slice(0, n) : [] },
-    { start: timed ? heard(cue.words[n][0]) : middle, end: cue.end, text: right.join(' '), words: timed ? cue.words.slice(n) : [] }
+    { ...cue, end: timed ? heard(cue.words[n - 1][1]) : middle, text: left.join(' '), words: timed ? cue.words.slice(0, n) : [] },
+    { ...cue, start: timed ? heard(cue.words[n][0]) : middle, text: right.join(' '), words: timed ? cue.words.slice(n) : [] }
   );
 }
 
@@ -58,7 +58,7 @@ export function mergeNext(cues: Cue[], i: number): Cue[] {
   const [a, b] = [cues[i], cues[i + 1]];
   if (!b) return cues;
   const words = a.words.length && b.words.length ? [...a.words, ...b.words] : [];
-  return cues.toSpliced(i, 2, { start: a.start, end: Math.max(a.end, b.end), text: `${a.text} ${b.text}`, words });
+  return cues.toSpliced(i, 2, { ...a, end: Math.max(a.end, b.end), text: `${a.text} ${b.text}`, words });
 }
 
 /** An empty line at a time, kept in order. Returns the list and where it went. */
@@ -67,7 +67,20 @@ export function insertAt(cues: Cue[], time: number): [Cue[], number] {
   let i = cues.findIndex((c) => c.start > start);
   if (i < 0) i = cues.length;
   const next = cues[i]?.start ?? Infinity;
-  return [cues.toSpliced(i, 0, { start, end: round(Math.min(start + 2, Math.max(next, start + 0.5))), text: '', words: [] }), i];
+  return [cues.toSpliced(i, 0, { start, end: round(Math.min(start + 2, Math.max(next, start + 0.5))), text: '', words: [], speaker: cues[i - 1]?.speaker }), i];
+}
+
+export type Scope = 'line' | 'on' | 'all';
+
+export const isNumbered = (speaker: string) => /^Speaker \d+$/.test(speaker);
+
+/** Name the speaker of one line, of it and those after it up to the next speaker, or of all their lines. */
+export function setSpeaker(cues: Cue[], i: number, name: string, scope: Scope): Cue[] {
+  const old = cues[i].speaker ?? '';
+  const same = (c: Cue) => (c.speaker ?? '') === old;
+  let end = i + 1;
+  while (scope === 'on' && end < cues.length && same(cues[end])) end++;
+  return cues.map((c, n) => ((scope === 'all' ? same(c) : n >= i && n < end) ? { ...c, speaker: name } : c));
 }
 
 /** The line being spoken: the last one that has started. */

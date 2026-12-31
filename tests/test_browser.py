@@ -15,7 +15,7 @@ from immich_asr.service import Service
 from immich_asr.transcribe import Cue, Word
 from immich_asr.web import WEB_BUILD, create_app
 from tests.fake_immich import KEY, FakeImmich
-from tests.test_app import work
+from tests.test_app import voices, work
 from tests.test_immich_asr import make_video
 
 SHOTS = os.environ.get("SHOTS")  # a folder, to look at the result
@@ -358,3 +358,105 @@ def test_an_open_empty_line_does_not_shift_the_one_you_tap(page, site):
     page.get_by_role("button", name="Delete line at 0:09").click()  # below it
     saved(page)
     assert texts(site[1]) == [CUES[1].text, *(c.text for c in CUES[3:])]
+
+
+# ---- speakers and the list -----------------------------------------------------
+
+
+def test_naming_speakers(page, site):
+    _, svc, fake = site
+    beach = next(i for i, v in fake.videos.items() if v["originalFileName"] == "beach.mp4")
+    fake.videos[beach]["people"] = [{"name": "Grandma"}, {"name": "Tom"}]
+    voices(svc, lambda n: 1 if n in (0, 2, 5) else 2)
+    open_video(page)
+    whos = page.locator(".who")
+    expect(whos).to_have_text(["Speaker 1", "Speaker 2", "Speaker 1", "Speaker 2", "Speaker 1", "Speaker 2"])
+    whos.first.click()
+    panel = page.get_by_role("region", name="Speaker")
+    expect(panel.get_by_role("radio", name="All Speaker 1 lines")).to_be_checked()
+    panel.get_by_role("button", name="Grandma").click()
+    expect(whos).to_have_text(["Grandma", "Speaker 2", "Grandma", "Speaker 2", "Grandma", "Speaker 2"])
+    if SHOTS:
+        whos.nth(1).click()
+        expect(panel.get_by_role("button", name="Tom")).to_be_visible()
+        page.screenshot(path=f"{SHOTS}/speaker.png")
+        whos.nth(1).click()
+    # One line was someone else, who isn't in Immich.
+    whos.nth(2).click()
+    panel.get_by_label("Name").fill("Uncle Bo")
+    panel.get_by_label("Name").press("Enter")
+    expect(whos.nth(2)).to_have_text("Uncle Bo")
+    saved(page)
+    assert [c["speaker"] for c in svc.store.cues(beach)][:4] == ["Grandma", "Speaker 2", "Uncle Bo", "Speaker 2"]
+    page.get_by_role("button", name="Undo").click()
+    expect(whos.nth(2)).to_have_text("Grandma")
+    saved(page)
+
+    page.get_by_label("Back to the list").click()
+    page.get_by_role("link", name="Search").click()
+    page.get_by_label("Said by").select_option("Grandma")
+    expect(page.locator("li")).to_have_count(3)
+
+
+def test_naming_by_hand_from_here_on(page, site):
+    svc = site[1]
+    open_video(page)
+    page.get_by_role("button", name="Speaker: none").click()
+    page.get_by_label("Name").fill("Tom")
+    page.get_by_role("button", name="Use “Tom”").click()
+    expect(page.locator(".who")).to_have_text(["Tom"])
+    page.get_by_role("button", name="Edit line at 0:09").click()  # and in the middle, while editing
+    page.locator("textarea").fill("We run to the lake.")
+    page.get_by_role("button", name="Tom", exact=True).click()
+    page.get_by_role("radio", name="From here on").click()
+    page.get_by_label("Name").fill("Ann")
+    page.get_by_label("Name").press("Enter")
+    page.get_by_role("button", name="OK", exact=True).click()
+    saved(page)
+    expect(page.locator(".who")).to_have_text(["Tom", "Ann"])
+    assert texts(svc)[2] == "We run to the lake."
+
+
+def test_speakers_appear_when_found(page, site):
+    svc = site[1]
+    open_video(page)
+    expect(page.get_by_text("Finding speakers.")).to_be_visible()
+    voices(svc)
+    expect(page.locator(".who").first).to_have_text("Speaker 1")
+    page.on("dialog", lambda d: d.accept("1"))
+    page.get_by_label("More").click()
+    page.get_by_role("button", name="Find speakers again").click()
+    expect(page.get_by_text("Finding speakers.")).to_be_visible()
+    voices(svc)
+    expect(page.locator(".who")).to_have_text(["Speaker 1"])
+
+
+def test_long_list_keeps_its_place(page, site):
+    _, svc, fake = site
+    for n in range(148):
+        fake.add(f"clip{n:03d}.mp4", taken=f"2023-{n // 13 + 1:02d}-{n % 13 + 1:02d}T10:00:00Z")
+    svc._scan()
+    with svc.store.tx(write=True) as c:
+        c.execute("UPDATE videos SET state = 'ready'")
+    page.reload()
+    rows = page.locator(".item")
+    expect(rows).to_have_count(50)
+    for wanted in (100, 150):
+        page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+        expect(rows).to_have_count(wanted)
+    page.evaluate("window.scrollTo(0, 6000)")
+    page.wait_for_timeout(11000)  # past the regular status update, which used to reset the list
+    expect(rows).to_have_count(150)
+    assert page.evaluate("window.scrollY") == 6000
+    page.locator(".item a").nth(100).click()  # Playwright may scroll a little to reach it
+    page.get_by_label("Back to the list").click()
+    expect(rows).to_have_count(150)
+    assert page.evaluate("window.scrollY") > 4000
+
+    page.get_by_role("button", name="Order: newest first").click()
+    expect(rows.first).to_contain_text("clip000.mp4")
+    expect(page.locator("h2").first).to_have_text("January 2023")
+    if SHOTS:
+        page.screenshot(path=f"{SHOTS}/order.png")
+    page.reload()
+    expect(rows.first).to_contain_text("Jan 1, 2023")
