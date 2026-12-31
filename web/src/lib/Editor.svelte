@@ -129,7 +129,7 @@
   let draftTimer: ReturnType<typeof setTimeout>;
 
   async function edit(i: number) {
-    if (editing >= 0) i -= finish() && i > editing ? 1 : 0;
+    i = settle(i);
     resume = !!player && !player.paused;
     player?.pause();
     base = cues[i];
@@ -162,6 +162,12 @@
     return emptied;
   }
 
+  /** Close any open line first. If it was empty it goes away, and line i may move up. */
+  function settle(i: number): number {
+    const open = editing;
+    return open >= 0 && finish() && i > open ? i - 1 : i;
+  }
+
   function done() {
     const from = base?.start ?? 0;
     finish();
@@ -174,6 +180,13 @@
     editing = -1;
     if (!base?.text) change(remove(cues, i), false);
     else if (recorded) undo();
+  }
+
+  /** The bin next to the pencil. No question asked: Undo is right there. */
+  function removeLine(i: number) {
+    i = settle(i);
+    change(remove(cues, i));
+    toast('Line deleted. Undo brings it back.');
   }
 
   function structural(work: (i: number) => Cue[]) {
@@ -351,6 +364,9 @@
             <button class="plain pen" aria-label="Edit line at {clock(cue.start)}" onclick={() => edit(i)}>
               <svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M3 17.2V21h3.8L17.8 10 14 6.2 3 17.2zM20.7 7a1 1 0 000-1.4l-2.3-2.3a1 1 0 00-1.4 0L15.1 5.1l3.8 3.8z" /></svg>
             </button>
+            <button class="plain pen" aria-label="Delete line at {clock(cue.start)}" onclick={() => removeLine(i)}>
+              <svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M6 19a2 2 0 002 2h8a2 2 0 002-2V7H6zM19 4h-3.5l-1-1h-5l-1 1H5v2h14z" /></svg>
+            </button>
           </div>
         {/if}
       {:else}
@@ -359,11 +375,11 @@
     </div>
 
     <footer>
-      {#if showTags}<TagBox {id} mode={video.tag_mode} />{/if}
+      {#if showTags}<TagBox {id} />{/if}
       <div class="bar">
         <button onclick={undo} disabled={!history.length}>Undo</button>
         <button onclick={addLine}>Add line</button>
-        {#if video.tag_mode !== 'off' && !video.removed}<button aria-expanded={showTags} onclick={() => (showTags = !showTags)}>Tags</button>{/if}
+        {#if !video.removed}<button aria-expanded={showTags} onclick={() => (showTags = !showTags)}>Tags</button>{/if}
         <span class="spacer"></span>
         {#if video.review === 'done'}
           <button onclick={() => setDone(false)}>Reopen</button>

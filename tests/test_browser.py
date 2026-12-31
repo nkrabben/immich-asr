@@ -1,5 +1,6 @@
 """The real page in a phone-sized browser. Needs `npm run build` in web/ and a system Chromium."""
 
+import os
 import re
 import shutil
 import threading
@@ -17,6 +18,7 @@ from tests.fake_immich import KEY, FakeImmich
 from tests.test_app import work
 from tests.test_immich_asr import make_video
 
+SHOTS = os.environ.get("SHOTS")  # a folder, to look at the result
 CHROMIUM = shutil.which("chromium")
 pytestmark = pytest.mark.skipif(not CHROMIUM or not (WEB_BUILD / "index.html").exists(), reason="needs Chromium and web/build")
 
@@ -71,9 +73,8 @@ def page(browser, site):
     page.set_default_timeout(5000)
     problems = []
     page.on("pageerror", lambda e: problems.append(str(e)))
+    assert context.request.post(f"{site[0]}/api/login", data={"password": "open sesame"}).ok
     page.goto(site[0])
-    page.get_by_label("Password").fill("open sesame")
-    page.get_by_role("button", name="Log in").click()
     expect(page.get_by_role("tab", name="To review 2")).to_be_visible()
     yield page
     context.close()
@@ -93,6 +94,17 @@ def texts(svc, name="beach.mp4") -> list[str]:
 
 def saved(page):
     expect(page.locator("header [role=status]")).to_have_text("Saved")
+
+
+def test_login_form(page, site):
+    page.get_by_role("link", name="Settings").click()
+    page.get_by_role("button", name="Log out").click()
+    page.get_by_label("Password").fill("wrong")
+    page.get_by_role("button", name="Log in").click()
+    expect(page.get_by_text("Wrong password")).to_be_visible()
+    page.get_by_label("Password").fill("open sesame")
+    page.get_by_role("button", name="Log in").click()
+    expect(page.get_by_role("tab", name="To review 2")).to_be_visible()
 
 
 def test_tapping_a_line_plays_it(page):
@@ -126,12 +138,12 @@ def test_split_join_delete_and_undo(page, site):
     page.get_by_role("button", name="Split").click()
     saved(page)
     assert texts(svc)[1:3] == ["Brain your", "jacket, please."]
-    page.locator("[data-line='1'] .pen").click()
+    page.get_by_role("button", name="Edit line at 0:05").first.click()
     page.get_by_role("button", name="Join next").click()
     saved(page)
     assert texts(svc)[1] == "Brain your jacket, please."
-    page.locator("[data-line='1'] .pen").click()
-    page.get_by_role("button", name="Delete").click()
+    page.get_by_role("button", name="Edit line at 0:05").first.click()
+    page.get_by_role("button", name="Delete", exact=True).click()
     saved(page)
     assert len(texts(svc)) == len(CUES) - 1
     page.get_by_role("button", name="Undo").click()
@@ -208,13 +220,56 @@ def test_tags_from_settings_to_immich(page, site):
     expect(page.get_by_text("About to change: 2 videos")).to_be_visible()
     svc._sync_tags()
 
-    page.get_by_role("link", name="Transcripts").click()
+    assert fake.tags_on(next(iter(fake.videos))) == {"transcript/to review"}
+
+
+def test_pick_create_and_remove_tags(page, site):
+    fake = site[2]
+    for name in ("Grandma", "dog", "lake/summer", *(f"place/{n}" for n in range(60))):
+        fake.make_tag(name)
     open_video(page)
     page.get_by_role("button", name="Tags").click()
-    expect(page.locator(".tag")).to_have_text(["transcript/to review"])
-    page.get_by_label("Add a tag").fill("Lake House")
-    page.get_by_role("button", name="Add", exact=True).click()
-    expect(page.locator(".tag")).to_have_count(2)
-    assert "lake house" in fake.tag_ids
-    page.get_by_role("button", name="Remove lake house").click()
-    expect(page.locator(".tag")).to_have_count(1)
+    panel = page.get_by_role("region", name="Tags")
+    expect(panel.get_by_text("No tags on this video yet.")).to_be_visible()
+    panel.get_by_role("button", name="dog").click()
+    expect(panel.locator(".tag")).to_have_count(1)
+    find = panel.get_by_label("Find or create a tag")
+    find.fill("grandma")  # exists, in other capitals: used as it is, not created again
+    expect(panel.get_by_role("button", name="Create")).to_have_count(0)
+    find.press("Enter")
+    expect(panel.locator(".tag")).to_have_count(2)
+    find.fill("Lake House")
+    panel.get_by_role("button", name="Create “lake house”").click()
+    expect(panel.locator(".tag")).to_have_count(3)
+    beach = next(i for i, v in fake.videos.items() if v["originalFileName"] == "beach.mp4")
+    assert fake.tags_on(beach) == {"dog", "Grandma", "lake house"}
+    panel.get_by_role("button", name="Remove dog").click()
+    expect(panel.locator(".tag")).to_have_count(2)
+    expect(panel.locator(".choices button").first).to_have_text("dog")  # just used, so first again
+    if SHOTS:
+        page.screenshot(path=f"{SHOTS}/tags.png")
+
+
+def test_bin_deletes_a_line_and_undo_restores_it(page, site):
+    open_video(page)
+    page.get_by_role("button", name="Delete line at 0:05").click()
+    saved(page)
+    assert texts(site[1])[1] == "We walk to the lake."
+    page.get_by_role("button", name="Undo").click()
+    saved(page)
+    assert texts(site[1]) == [c.text for c in CUES]
+
+
+def test_an_open_empty_line_does_not_shift_the_one_you_tap(page, site):
+    open_video(page)
+    page.locator("video").evaluate("v => { v.currentTime = 7 }")
+    page.get_by_role("button", name="Add line").click()
+    expect(page.locator("textarea")).to_be_visible()
+    page.get_by_role("button", name="Delete line at 0:01").click()  # above the empty line
+    saved(page)
+    assert texts(site[1]) == [c.text for c in CUES[1:]]
+    page.locator("video").evaluate("v => { v.currentTime = 7 }")
+    page.get_by_role("button", name="Add line").click()
+    page.get_by_role("button", name="Delete line at 0:09").click()  # below it
+    saved(page)
+    assert texts(site[1]) == [CUES[1].text, *(c.text for c in CUES[3:])]

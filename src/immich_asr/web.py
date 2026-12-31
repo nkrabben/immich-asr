@@ -136,7 +136,6 @@ def video(v: Video, svc: Svc) -> dict:
         "cues": svc.store.cues(v["id"]),
         "corrected": svc.store.revision(v["id"]) is not None,
         "immich_url": f"{svc.cfg.public_url}/photos/{v['id']}",
-        "tag_mode": svc.tagger.mode,
     }
 
 
@@ -232,8 +231,8 @@ class TagSettings(BaseModel):
 
 
 @router.get("/tags")
-def all_tags(svc: Svc) -> list[str]:
-    return sorted(svc.api.tags())
+def tag_choices(svc: Svc) -> dict[str, list[str]]:
+    return svc.tagger.choices(svc.api)
 
 
 @router.get("/videos/{video_id}/tags")

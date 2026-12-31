@@ -11,9 +11,9 @@
   };
   const labels: [keyof Names, string][] = [['to_review', 'Transcribed, not proofread yet'], ['done', 'Proofread'], ['no_speech', 'No speech found']];
   const modes: [TagMode, string, string][] = [
-    ['off', 'Off', 'Nothing in Immich changes.'],
-    ['dry_run', 'Dry run', 'Shows below what would be tagged. Nothing in Immich changes.'],
-    ['on', 'On', 'Keeps the tags below up to date, and lets you add your own while proofreading.']
+    ['off', 'Off', 'No status tags.'],
+    ['dry_run', 'Dry run', 'Shows below what would be tagged, without doing it.'],
+    ['on', 'On', 'Keeps the tags below up to date on every video.']
   ];
 
   let tags = $state<Tags | null>(null);
@@ -62,7 +62,7 @@
   };
 
   const undo = () => {
-    if (!confirm('Remove every tag this app added in Immich, and switch tags off? Tags you added in Immich stay.')) return;
+    if (!confirm('Remove every tag this app added in Immich, including ones you picked here, and switch status tags off? Tags you added in Immich stay.')) return;
     attempt('tags', async () => {
       const r = await api.post<{ removed: number }>('/api/settings/tags/undo');
       show(await api.get<Tags>('/api/settings/tags'));
@@ -95,7 +95,8 @@
 {:else}
 <div class="stack">
   <form class="card stack" onsubmit={saveTags}>
-    <h1>Tags in Immich</h1>
+    <h1>Status tags in Immich</h1>
+    <p class="muted small">Added by the app as you work. Tags you pick yourself while proofreading are always added right away.</p>
     {#each modes as [value, label, about]}
       <label class="mode"><input type="radio" name="mode" {value} bind:group={mode} /><span><b>{label}</b><br /><span class="muted small">{about}</span></span></label>
     {/each}
@@ -104,7 +105,7 @@
     {#each labels as [k, label]}
       <label class="field"><span>{label}</span><input bind:value={names[k]} autocapitalize="none" autocomplete="off" /></label>
     {/each}
-    <p class="muted small">The API key also needs <code>tag.read</code>, <code>tag.create</code> and <code>tag.asset</code>.</p>
+    <p class="muted small">For any tags, the API key also needs <code>tag.read</code>, <code>tag.create</code> and <code>tag.asset</code>.</p>
     {#if error.tags}<p class="err" role="alert">{error.tags}</p>{/if}
     <div class="row"><button class="primary" disabled={busy || !changed}>Save</button></div>
 

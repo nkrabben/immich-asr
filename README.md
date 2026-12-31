@@ -7,7 +7,8 @@ proofread and search the transcripts. English only by default.
   attached to Immich's network. It is not part of Immich's compose file.
 - **Reads:** videos through the Immich API. None of Immich's folders or its
   database are mounted or connected.
-- **Writes:** only tags, only through the API, and only if you switch them on.
+- **Writes:** only tags, only through the API: the ones you pick, and status tags if you
+  switch them on.
 - **State:** SQLite in the `asr-data` volume (`/data/asr.db`). Back this up: your
   corrections exist nowhere else.
 - **Network:** the model is downloaded once from Hugging Face (about 650 MB, kept
@@ -49,6 +50,7 @@ The Immich addresses and key can also be changed in Settings, which wins over
 ## Proofreading
 
 - Tap a line to play it. The pencil (or `e`) edits it, `Enter` saves and `Esc` cancels.
+- The bin deletes a line, and Undo brings it back.
 - Dotted words are ones the model was unsure of. It can also be wrong and sure.
 - Everything saves by itself. **Done** marks the video proofread and opens the next.
 - The model's own text is never changed. Corrections are stored separately, with
@@ -61,12 +63,13 @@ version, and Immich's checksum of the original.
 
 ## Tags
 
-Off at first. In Settings, "Dry run" lists what would be tagged, and "On" does it:
-
+- **Your own tags:** the Tags button under a transcript lists your Immich tags. Tap
+  one to add it, or type a new one. New tags are lower case; a tag that already
+  exists is used as it is.
 - **Status tags** follow each video: `transcript/to review`, `transcript/done` and
-  `transcript/no speech`. You can rename them, or leave one empty to not use it.
-- **Your own tags** can be added while proofreading. New tags are lower case; a tag
-  that already exists is used as it is.
+  `transcript/no speech`. They are off at first. In Settings, "Dry run" lists what
+  would be tagged, and "On" does it. You can rename them, or leave one empty to
+  not use it.
 
 Only tags this app added are ever removed. Settings has a log of every change and
 a button to take them all off again.

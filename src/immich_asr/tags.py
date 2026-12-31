@@ -1,7 +1,8 @@
 """Everything this app changes in Immich, which is only tags.
 
-Off until enabled in Settings. "dry_run" shows what would change. Tags that
-were on a video before this app came along are never removed.
+Status tags follow each video by themselves, so they are off until enabled in
+Settings, and "dry_run" shows what they would change. Your own tags are added
+when you pick them. Tags that were on a video before are never removed.
 """
 
 from __future__ import annotations
@@ -104,11 +105,18 @@ class Tagger:
             for name, i in sorted(api.asset_tags(video_id).items())
         ]
 
+    def choices(self, api: ImmichAPI) -> dict[str, list[str]]:
+        """Tags to pick from, without the automatic ones. `recent` is what was last added here."""
+        automatic = set(self.names().values())
+        names = sorted((n for n in api.tags() if n not in automatic), key=str.lower)
+        with self.store.tx() as c:
+            rows = c.execute("SELECT name FROM tag_log WHERE action = 'add' GROUP BY name ORDER BY max(id) DESC").fetchall()
+        return {"all": names, "recent": [r["name"] for r in rows if r["name"] in names][:8]}
+
     def add_own(self, api: ImmichAPI, video_id: str, name: str) -> str:
         name = clean(name)
         if not name:
             raise ValueError("Type a tag name")
-        self._require_on()
         with self.lock:
             existing = api.tags()
             tag_id = self._resolve(api, name, existing)
@@ -117,7 +125,6 @@ class Tagger:
         return name
 
     def remove_own(self, api: ImmichAPI, video_id: str, tag_id: str) -> None:
-        self._require_on()
         with self.lock:
             with self.store.tx() as c:
                 r = c.execute(
@@ -129,7 +136,7 @@ class Tagger:
             self._remove(api, video_id, tag_id, r["name"], True)
 
     def undo_all(self, api: ImmichAPI) -> int:
-        """Take off every tag this app added, and switch tagging off so they don't come back."""
+        """Take off every tag this app added, and switch status tags off so they don't come back."""
         self.store.set(tag_mode="off")
         with self.lock:
             with self.store.tx() as c:
@@ -153,12 +160,6 @@ class Tagger:
             ]
 
     # ---- plumbing -------------------------------------------------------------------
-
-    def _require_on(self) -> None:
-        if self.mode == "dry_run":
-            raise ValueError("Dry run is on, so nothing was changed in Immich")
-        if self.mode == "off":
-            raise ValueError("Tags are switched off in Settings")
 
     @staticmethod
     def _resolve(api: ImmichAPI, name: str, existing: dict[str, str]) -> str:

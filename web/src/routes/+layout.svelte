@@ -76,7 +76,7 @@
     {@render children()}
   </main>
 {/if}
-<div class={["toast", { shown: app.toast }]} role="status">{app.toast}</div>
+<div class={["toast", { shown: app.toast, raised: editing }]} role="status">{app.toast}</div>
 
 <style>
   .center { max-width: 400px; margin: 12vh auto 0; text-align: center; padding: 1.5rem; }
@@ -86,5 +86,6 @@
   main { max-width: 760px; margin: 0 auto; padding: 1rem 1rem 4rem; }
   main.editing { max-width: 1100px; padding: 0; }
   .toast { position: fixed; bottom: calc(1rem + env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%); background: var(--text); color: var(--bg); padding: .7rem 1.1rem; border-radius: 10px; visibility: hidden; z-index: 20; max-width: 90vw; }
+  .toast.raised { bottom: calc(5rem + env(safe-area-inset-bottom)); } /* keep the editor's Undo reachable */
   .toast.shown { visibility: visible; }
 </style>

@@ -236,13 +236,24 @@ def tag_settings(web, mode="on", **names):
     return r.json()
 
 
-def test_nothing_is_written_until_tags_are_on(svc, fake, clip, web):
+def test_no_status_tags_until_they_are_on(svc, fake, clip, web):
     v = ready(svc, fake, clip)
     svc._sync_tags()
     assert tag_settings(web, "dry_run")["preview"][0]["add"] == "transcript/to review"
     svc._sync_tags()
-    assert "Dry run" in web.post(f"/api/videos/{v}/tags", json={"name": "x"}).json()["detail"]
     assert fake.writes == [] and fake.tag_ids == {}
+
+
+def test_own_tags_work_without_status_tags(svc, fake, clip, web):
+    v = ready(svc, fake, clip)
+    for name in ("dog", "lake", "transcript/done"):
+        fake.make_tag(name)
+    assert svc.tagger.mode == "off"
+    web.post(f"/api/videos/{v}/tags", json={"name": "lake"})
+    svc._sync_tags()
+    assert fake.tags_on(v) == {"lake"}
+    # The automatic ones aren't offered; "transcript" is only their parent, but it is a real tag.
+    assert web.get("/api/tags").json() == {"all": ["dog", "lake", "transcript"], "recent": ["lake"]}
 
 
 def test_status_tags_follow_the_review(svc, fake, clip, web):

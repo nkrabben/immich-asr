@@ -43,7 +43,7 @@ export interface Summary {
 }
 export interface Cue { start: number; end: number; text: string; words: [number, number, number][] }
 export interface Video extends Summary {
-  version: number; cues: Cue[]; corrected: boolean; immich_url: string; tag_mode: TagMode;
+  version: number; cues: Cue[]; corrected: boolean; immich_url: string;
 }
 export interface Status {
   counts: Record<string, number>; working: string | null; loading: boolean; seconds_left: number | null;
