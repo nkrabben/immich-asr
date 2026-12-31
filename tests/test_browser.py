@@ -275,6 +275,65 @@ def test_parent_tag_limits_the_picker(page, site):
     assert "video/dog" in fake.tag_ids
 
 
+def cues_of(svc, name="beach.mp4") -> list[dict]:
+    with svc.store.tx() as c:
+        return svc.store.cues(c.execute("SELECT id FROM videos WHERE file_name = ?", (name,)).fetchone()["id"])
+
+
+def test_scrubber_and_rewind(page):
+    open_video(page)
+    scrubber = page.get_by_label("Position")
+    page.wait_for_function("document.querySelector('video').readyState >= 1")
+    scrubber.fill("20")
+    page.wait_for_function("document.querySelector('video').currentTime === 20")
+    page.get_by_role("button", name="−2 s").click()
+    page.wait_for_function("document.querySelector('video').currentTime === 18")
+    expect(scrubber).to_have_value("18")
+    expect(page.get_by_text("0:18.0 / 0:30")).to_be_visible()
+    page.get_by_role("button", name="Play").click()  # it moves along by itself
+    page.wait_for_function("document.querySelector('input[type=range]').value > 18.5")
+
+
+def test_adjust_line_times(page, site):
+    svc = site[1]
+    open_video(page)
+    page.wait_for_function("document.querySelector('video').readyState >= 1")
+    page.get_by_role("button", name="Edit line at 0:05").click()
+    page.locator("textarea").fill("Bring your jacket, please.")
+    page.get_by_role("button", name="Start half a second earlier").click()
+    expect(page.locator("output").first).to_have_text("0:04.50")
+    page.get_by_role("button", name="End half a second later").click()
+    if SHOTS:
+        page.screenshot(path=f"{SHOTS}/times.png")
+    saved(page)
+    line = cues_of(svc)[1]
+    assert (line["start"], line["end"], line["text"]) == (4.5, 7.0, "Bring your jacket, please.")
+    page.locator("textarea").fill("Bring a jacket, please.")  # typing after keeps the new times
+    page.get_by_label("Position").fill("4.25")
+    page.get_by_role("button", name="Start where the video is now").click()
+    for _ in range(12):  # can't pass the line before it, which starts at 1
+        page.get_by_role("button", name="Start half a second earlier").click()
+    page.get_by_role("button", name="OK", exact=True).click()
+    saved(page)
+    line = cues_of(svc)[1]
+    assert (line["start"], line["end"], line["text"]) == (1, 7.0, "Bring a jacket, please.")
+    page.get_by_role("button", name="Undo").click()  # the whole edit is one step
+    saved(page)
+    assert cues_of(svc) == [c.compact() for c in CUES]
+
+
+def test_undo_takes_back_an_added_line(page, site):
+    open_video(page)
+    page.get_by_role("button", name="Add line").click()
+    page.locator("textarea").fill("New")
+    page.get_by_role("button", name="OK", exact=True).click()
+    expect(page.locator("[data-line]")).to_have_count(len(CUES) + 1)
+    page.get_by_role("button", name="Undo").click()
+    expect(page.locator("[data-line]")).to_have_count(len(CUES))
+    saved(page)
+    assert texts(site[1]) == [c.text for c in CUES]
+
+
 def test_bin_deletes_a_line_and_undo_restores_it(page, site):
     open_video(page)
     page.get_by_role("button", name="Delete line at 0:05").click()

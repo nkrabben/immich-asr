@@ -4,6 +4,23 @@ import type { Cue } from './api';
 
 const tokens = (text: string) => text.split(/\s+/).filter(Boolean);
 const round = (n: number) => Math.round(n * 100) / 100;
+const clamp = (n: number, low: number, high: number) => Math.min(Math.max(n, low), high);
+
+const SHORTEST = 0.1;
+
+/**
+ * Move a line's start or end as far as allowed. Lines stay in order and never get an end before their
+ * start, but may overlap, as people do. Word timings stay as the model heard them.
+ */
+export function setTime(cues: Cue[], i: number, edge: 'start' | 'end', to: number, duration: number): Cue[] {
+  const cue = cues[i];
+  const [low, high] =
+    edge === 'start'
+      ? [cues[i - 1]?.start ?? 0, Math.min(cue.end - SHORTEST, cues[i + 1]?.start ?? Infinity)]
+      : [cue.start + SHORTEST, Math.max(duration, cue.end)];
+  const time = round(clamp(to, low, Math.max(low, high)));
+  return time === cue[edge] ? cues : cues.with(i, { ...cue, [edge]: time });
+}
 
 /** Word timings survive an edit if the word count does. A word you changed is no longer unsure. */
 export function setText(cues: Cue[], i: number, text: string): Cue[] {
@@ -29,10 +46,11 @@ export function split(cues: Cue[], i: number, at: number): Cue[] {
   // A split inside a word makes one more word than there are timings.
   const timed = cue.words.length === n + right.length;
   const middle = round(cue.start + ((cue.end - cue.start) * left.join(' ').length) / cue.text.length);
+  const heard = (t: number) => clamp(t, cue.start, cue.end); // the line's times may have been moved since
   return cues.toSpliced(
     i, 1,
-    { start: cue.start, end: timed ? cue.words[n - 1][1] : middle, text: left.join(' '), words: timed ? cue.words.slice(0, n) : [] },
-    { start: timed ? cue.words[n][0] : middle, end: cue.end, text: right.join(' '), words: timed ? cue.words.slice(n) : [] }
+    { start: cue.start, end: timed ? heard(cue.words[n - 1][1]) : middle, text: left.join(' '), words: timed ? cue.words.slice(0, n) : [] },
+    { start: timed ? heard(cue.words[n][0]) : middle, end: cue.end, text: right.join(' '), words: timed ? cue.words.slice(n) : [] }
   );
 }
 

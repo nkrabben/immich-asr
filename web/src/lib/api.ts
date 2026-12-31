@@ -56,6 +56,13 @@ export function clock(seconds: number): string {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 }
 
+/** With decimals: 0:05.32 */
+export function precise(seconds: number, digits = 2): string {
+  const units = Math.round(seconds * 10 ** digits);
+  const perMinute = 60 * 10 ** digits;
+  return `${Math.floor(units / perMinute)}:${((units % perMinute) / 10 ** digits).toFixed(digits).padStart(digits + 3, '0')}`;
+}
+
 /** Immich's local time carries a "Z" it doesn't mean, so read it as UTC to show it unshifted. */
 export function day(iso: string): string {
   const d = new Date(iso);

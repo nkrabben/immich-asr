@@ -1,14 +1,15 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { beforeNavigate, goto } from '$app/navigation';
-  import { api, clock, type ApiError, type Cue, type Video } from './api';
-  import { current, insertAt, mergeNext, remove, setText, split } from './cues';
+  import { api, clock, precise, type ApiError, type Cue, type Video } from './api';
+  import { current, insertAt, mergeNext, remove, setText, setTime, split } from './cues';
   import { refresh, toast } from './state.svelte';
   import TagBox from './TagBox.svelte';
 
   let { id, startAt }: { id: string; startAt: number | null } = $props();
 
   const UNSURE = 0.5;
+  const NUDGE = 0.5;
   const SPEEDS = [1, 1.25, 1.5, 0.75];
 
   let video = $state<Video | null>(null);
@@ -78,12 +79,15 @@
   let list = $state<HTMLElement>();
   let paused = $state(true);
   let speed = $state(1);
+  let time = $state(0);
+  let length = $state(0);
   let active = $state(-1);
   let stopAt = Infinity;
   let handsOff = 0; // don't scroll by ourselves until then: they're scrolling
 
   function watch() {
     if (!player) return;
+    time = player.currentTime;
     const at = current(cues, player.currentTime);
     if (at !== active) {
       active = at;
@@ -112,6 +116,13 @@
     stopAt = Infinity;
     if (player.paused) player.play().catch(() => {});
     else player.pause();
+  }
+
+  function seek(to: number) {
+    if (!player) return;
+    stopAt = Infinity;
+    time = Math.min(Math.max(to, 0), length || to);
+    player.currentTime = time;
   }
 
   function nextSpeed() {
@@ -157,7 +168,8 @@
   function finish(): boolean {
     applyDraft();
     const emptied = !draft.trim();
-    if (emptied) change(remove(cues, editing), !recorded && !!base?.text);
+    // An added line left empty was never there; an old one that was emptied is deleted.
+    if (emptied) base?.text ? change(remove(cues, editing), !recorded) : undo();
     editing = -1;
     return emptied;
   }
@@ -176,10 +188,8 @@
 
   function cancel() {
     clearTimeout(draftTimer);
-    const i = editing;
     editing = -1;
-    if (!base?.text) change(remove(cues, i), false);
-    else if (recorded) undo();
+    if (recorded) undo();
   }
 
   /** The bin next to the pencil. No question asked: Undo is right there. */
@@ -196,6 +206,15 @@
     change(work(i));
   }
 
+  function moveEdge(edge: 'start' | 'end', to: number) {
+    applyDraft();
+    const next = setTime(cues, editing, edge, to, length);
+    if (next === cues) return;
+    change(next, !recorded);
+    recorded = true;
+    base = { ...base!, start: next[editing].start, end: next[editing].end };
+  }
+
   function splitHere() {
     const at = field?.selectionStart ?? 0;
     // Positions are in the draft; the saved text has single spaces.
@@ -207,8 +226,11 @@
   function addLine() {
     if (editing >= 0) finish();
     const [next, i] = insertAt(cues, player?.currentTime ?? 0);
-    cues = next; // not a change until something is typed
+    const before = cues;
+    cues = next; // not saved until something is typed
     edit(i);
+    history = [...history.slice(-99), before];
+    recorded = true;
   }
 
   function editKey(e: KeyboardEvent) {
@@ -325,12 +347,18 @@
         <p class="pad muted">This video is no longer in Immich. Its transcript is kept here.</p>
       {:else}
         <!-- svelte-ignore a11y_media_has_caption -->
-        <video bind:this={player} bind:paused bind:playbackRate={speed} src="/api/videos/{id}/stream" controls playsinline preload="metadata"
-          onloadedmetadata={() => startAt !== null && player && (player.currentTime = startAt)}
+        <video bind:this={player} bind:paused bind:playbackRate={speed} src="/api/videos/{id}/stream" bind:duration={length} playsinline preload="metadata"
+          onclick={toggle} onloadedmetadata={() => startAt !== null && seek(startAt)}
           onplay={() => requestAnimationFrame(watch)} onseeked={watch} onerror={() => (playError = true)}></video>
         {#if playError}<p class="pad err small">This video can't be played. Immich may be down, or your browser may not support its format.</p>{/if}
+        <div class="scrub">
+          <input type="range" min="0" max={length || video.duration} step="0.01" value={time} aria-label="Position"
+            aria-valuetext={clock(time)} oninput={(e) => seek(e.currentTarget.valueAsNumber)} />
+          <span class="small">{precise(time, 1)} / {clock(length || video.duration)}</span>
+        </div>
         <div class="controls">
-          <button onclick={() => player && (player.currentTime -= 5)}>−5 s</button>
+          <button onclick={() => seek(time - 5)}>−5 s</button>
+          <button onclick={() => seek(time - 2)}>−2 s</button>
           <button onclick={toggle}>{paused ? 'Play' : 'Pause'}</button>
           <button onclick={nextSpeed} aria-label="Speed {speed}">{speed}×</button>
         </div>
@@ -347,6 +375,15 @@
         {#if i === editing}
           <div class="edit card" data-line={i}>
             <textarea bind:this={field} bind:value={draft} oninput={typed} onkeydown={editKey} rows="3" aria-label="Text at {clock(cue.start)}" enterkeyhint="done"></textarea>
+            {#each [['start', 'Start'], ['end', 'End']] as const as [edge, label]}
+              <div class="time-row" role="group" aria-label={label}>
+                <span>{label}</span>
+                <button aria-label="{label} half a second earlier" onclick={() => moveEdge(edge, cue[edge] - NUDGE)}>−½</button>
+                <output>{precise(cue[edge])}</output>
+                <button aria-label="{label} half a second later" onclick={() => moveEdge(edge, cue[edge] + NUDGE)}>+½</button>
+                {#if !video.removed}<button aria-label="{label} where the video is now" onclick={() => moveEdge(edge, time)}>Now</button>{/if}
+              </div>
+            {/each}
             <div class="row">
               <button class="primary" onclick={done}>OK</button>
               {#if !video.removed}<button onclick={() => play(cue.start, Math.max(cue.end, cue.start + 0.5))}>Play line</button>{/if}
@@ -402,9 +439,12 @@
   summary::-webkit-details-marker { display: none; }
   .menu .card { position: absolute; right: 0; z-index: 10; width: max-content; padding: .3rem; box-shadow: 0 6px 24px #0003; }
   .menu .card > * { display: flex; align-items: center; justify-content: start; width: 100%; min-height: 44px; padding: 0 .8rem; color: var(--text); text-decoration: none; }
-  video { display: block; width: 100%; height: 32dvh; background: #000; object-fit: contain; }
+  video { display: block; width: 100%; height: 28dvh; background: #000; object-fit: contain; cursor: pointer; }
+  .scrub { display: flex; align-items: center; gap: .7rem; padding: .3rem .9rem 0; }
+  .scrub input { flex: 1; min-width: 0; height: 36px; margin: 0; padding: 0; border: none; background: none; accent-color: var(--primary); }
+  .scrub span { font-variant-numeric: tabular-nums; white-space: nowrap; }
   .controls { display: flex; justify-content: center; gap: .5rem; padding: .5rem; border-bottom: 1px solid var(--border); }
-  .controls button { min-width: 84px; }
+  .controls button { min-width: 78px; padding: 0 .8rem; }
   .lines { overflow-y: auto; padding: .5rem; overscroll-behavior: contain; }
   .line { display: flex; border-radius: 10px; }
   .line.active { background: var(--primary-soft); }
@@ -413,6 +453,10 @@
   .unsure { text-decoration: underline dotted var(--warn) 2px; text-underline-offset: 4px; }
   .pen { width: 44px; padding: 0; color: var(--muted); }
   .edit { margin: .4rem 0; padding: .6rem; }
+  .time-row { display: flex; align-items: center; gap: .4rem; margin-bottom: .5rem; }
+  .time-row > span { width: 2.6rem; }
+  .time-row button { padding: 0 .9rem; }
+  .time-row output { min-width: 4.4rem; text-align: center; font-variant-numeric: tabular-nums; }
   textarea { width: 100%; resize: vertical; margin-bottom: .5rem; line-height: 1.45; }
   footer { border-top: 1px solid var(--border); background: var(--bg); padding-bottom: env(safe-area-inset-bottom); }
   .bar { display: flex; gap: .5rem; padding: .5rem .75rem; }
