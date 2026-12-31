@@ -34,7 +34,7 @@ CUES = [cue("Okay, are we recording?", 1), cue("Brain your jacket, please.", 5, 
 @pytest.fixture(scope="module")
 def browser():
     with sync_playwright() as p:
-        b = p.chromium.launch(executable_path=CHROMIUM, args=["--no-sandbox", "--autoplay-policy=no-user-gesture-required"])
+        b = p.chromium.launch(executable_path=CHROMIUM, args=["--no-sandbox", "--disable-gpu", "--autoplay-policy=no-user-gesture-required"])
         yield b
         b.close()
 
@@ -248,6 +248,27 @@ def test_pick_create_and_remove_tags(page, site):
     expect(panel.locator(".choices button").first).to_have_text("dog")  # just used, so first again
     if SHOTS:
         page.screenshot(path=f"{SHOTS}/tags.png")
+
+
+def test_parent_tag_limits_the_picker(page, site):
+    fake = site[2]
+    for name in ("dog", "video/trip"):
+        fake.make_tag(name)
+    fake.on.add((fake.tag_ids["dog"], next(iter(fake.videos))))  # outside the parent: another tag
+    page.get_by_role("link", name="Settings").click()
+    page.get_by_label("Parent tag").fill("Video")
+    page.get_by_role("button", name="Save", exact=True).click()
+    expect(page.get_by_label("Parent tag")).to_have_value("video")
+    if SHOTS:
+        page.screenshot(path=f"{SHOTS}/parent.png")
+    page.get_by_role("link", name="Transcripts").click()
+    open_video(page)
+    page.get_by_role("button", name="Tags").click()
+    expect(page.locator(".choices button")).to_have_text(["trip"])
+    page.get_by_label("Find or create a tag").fill("dog")
+    page.get_by_role("button", name="Create “dog”").click()
+    expect(page.locator(".tag")).to_have_text(["dog", "dog×"])
+    assert "video/dog" in fake.tag_ids
 
 
 def test_bin_deletes_a_line_and_undo_restores_it(page, site):

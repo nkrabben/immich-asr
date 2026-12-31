@@ -65,7 +65,8 @@ version, and Immich's checksum of the original.
 
 - **Your own tags:** the Tags button under a transcript lists your Immich tags. Tap
   one to add it, or type a new one. New tags are lower case; a tag that already
-  exists is used as it is.
+  exists is used as it is. To see only part of your tags, set a parent tag in
+  Settings: only tags under it are offered, and new ones are created in it.
 - **Status tags** follow each video: `transcript/to review`, `transcript/done` and
   `transcript/no speech`. They are off at first. In Settings, "Dry run" lists what
   would be tagged, and "On" does it. You can rename them, or leave one empty to
@@ -115,5 +116,5 @@ gives its memory back. Model versions are pinned to exact commits.
 
 ```bash
 (cd web && npm ci && npm run check && npm run build)
-uv run pytest -n 2    # browser tests need a system Chromium and web/build
+uv run pytest    # browser tests need a system Chromium and web/build
 ```

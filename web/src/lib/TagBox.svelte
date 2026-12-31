@@ -4,20 +4,21 @@
   import { toast } from './state.svelte';
 
   let { id }: { id: string } = $props();
-  let tags = $state<{ id: string; name: string; removable: boolean }[] | null>(null);
-  let choices = $state<{ all: string[]; recent: string[] }>({ all: [], recent: [] });
+  let tags = $state<{ id: string; name: string; short: string; removable: boolean }[] | null>(null);
+  let choices = $state<{ parent: string; all: string[]; recent: string[] }>({ parent: '', all: [], recent: [] });
   let typed = $state('');
   let busy = $state(false);
   let error = $state('');
 
   const SHOWN = 40;
   const query = $derived(typed.trim().toLowerCase());
-  const free = (name: string) => !tags?.some((t) => t.name === name);
+  // Already on the video. With a parent, a tag outside it can share a name with one inside: that's another tag.
+  const taken = $derived((tags ?? []).filter((t) => !choices.parent || t.short !== t.name).map((t) => t.short));
   // Last used first, then the rest by name; typing narrows it down.
   const matches = $derived(
-    [...choices.recent, ...choices.all.filter((n) => !choices.recent.includes(n))].filter((n) => free(n) && n.toLowerCase().includes(query))
+    [...choices.recent, ...choices.all.filter((n) => !choices.recent.includes(n))].filter((n) => !taken.includes(n) && n.toLowerCase().includes(query))
   );
-  const isNew = $derived(query && ![...choices.all, ...(tags ?? []).map((t) => t.name)].some((n) => n.toLowerCase() === query));
+  const isNew = $derived(query && ![...choices.all, ...taken].some((n) => n.toLowerCase() === query));
 
   async function load() {
     [tags, choices] = await Promise.all([api.get<typeof tags>(`/api/videos/${id}/tags`), api.get<typeof choices>('/api/tags')]);
@@ -57,7 +58,7 @@
 <section aria-label="Tags">
   <div class="row on">
     {#each tags ?? [] as t (t.id)}
-      <span class="tag">{t.name}{#if t.removable}<button class="plain" aria-label="Remove {t.name}" disabled={busy}
+      <span class="tag">{t.short}{#if t.removable}<button class="plain" aria-label="Remove {t.short}" disabled={busy}
             onclick={() => attempt(() => api.del(`/api/videos/${id}/tags/${t.id}`))}>×</button>{/if}</span>
     {:else}
       <span class="muted small">{tags ? 'No tags on this video yet.' : error ? '' : 'Loading…'}</span>
@@ -65,7 +66,7 @@
   </div>
   {#if error}<p class="err small" role="alert">{error}</p>{/if}
   <form onsubmit={enter}>
-    <input aria-label="Find or create a tag" placeholder="Find or create a tag" bind:value={typed} autocapitalize="none" autocomplete="off" enterkeyhint="done" />
+    <input aria-label="Find or create a tag" placeholder={choices.parent ? `Find or create a tag in ${choices.parent}` : 'Find or create a tag'} bind:value={typed} autocapitalize="none" autocomplete="off" enterkeyhint="done" />
   </form>
   <div class="row choices">
     {#if isNew}<button class="new" disabled={busy} onclick={() => add(query)}>Create “{query}”</button>{/if}

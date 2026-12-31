@@ -228,10 +228,11 @@ class TagName(BaseModel):
 class TagSettings(BaseModel):
     mode: Mode
     names: dict[Literal["to_review", "done", "no_speech"], str]
+    parent: str = Field(max_length=200)
 
 
 @router.get("/tags")
-def tag_choices(svc: Svc) -> dict[str, list[str]]:
+def tag_choices(svc: Svc) -> dict:
     return svc.tagger.choices(svc.api)
 
 
@@ -254,7 +255,7 @@ def remove_tag(v: Video, tag_id: str, svc: Svc) -> dict:
 @router.get("/settings/tags")
 def tag_settings(svc: Svc) -> dict:
     changes = svc.tagger.pending()
-    return {"mode": svc.tagger.mode, "names": svc.tagger.names(), "pending": len(changes), "preview": changes[:20],
+    return {"mode": svc.tagger.mode, "names": svc.tagger.names(), "parent": svc.tagger.parent, "pending": len(changes), "preview": changes[:20],
             "log": svc.tagger.log()}
 
 
@@ -262,7 +263,7 @@ def tag_settings(svc: Svc) -> dict:
 def save_tag_settings(body: TagSettings, svc: Svc) -> dict:
     if len(body.names) != 3:
         raise HTTPException(422, "All three tag names are needed (they can be empty)")
-    svc.tagger.configure(body.mode, body.names)
+    svc.tagger.configure(body.mode, body.names, body.parent)
     svc.tags_soon()
     return tag_settings(svc)
 

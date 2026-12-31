@@ -230,8 +230,8 @@ def test_export(svc, fake, clip, web):
 NAMES = {"to_review": "transcript/to review", "done": "transcript/done", "no_speech": "transcript/no speech"}
 
 
-def tag_settings(web, mode="on", **names):
-    r = web.put("/api/settings/tags", json={"mode": mode, "names": {**NAMES, **names}})
+def tag_settings(web, mode="on", parent="", **names):
+    r = web.put("/api/settings/tags", json={"mode": mode, "names": {**NAMES, **names}, "parent": parent})
     assert r.status_code == 200, r.text
     return r.json()
 
@@ -253,7 +253,23 @@ def test_own_tags_work_without_status_tags(svc, fake, clip, web):
     svc._sync_tags()
     assert fake.tags_on(v) == {"lake"}
     # The automatic ones aren't offered; "transcript" is only their parent, but it is a real tag.
-    assert web.get("/api/tags").json() == {"all": ["dog", "lake", "transcript"], "recent": ["lake"]}
+    assert web.get("/api/tags").json() == {"parent": "", "all": ["dog", "lake", "transcript"], "recent": ["lake"]}
+
+
+def test_own_tags_can_be_limited_to_a_parent(svc, fake, clip, web):
+    v = ready(svc, fake, clip)
+    for name in ("dog", "Video/Trip", "videogames", "transcript"):
+        fake.make_tag(name)
+    fake.on.add((fake.tag_ids["dog"], v))
+    web.post(f"/api/videos/{v}/tags", json={"name": "videogames"})
+    assert tag_settings(web, "off", parent=" Video/ ")["parent"] == "video"
+    assert web.get("/api/tags").json() == {"parent": "video", "all": ["Trip"], "recent": []}
+    for name in ("trip", "dog", "video/lake"):  # under the parent, even if the same name exists elsewhere
+        web.post(f"/api/videos/{v}/tags", json={"name": name})
+    assert fake.tags_on(v) == {"dog", "videogames", "Video/Trip", "Video/dog", "Video/lake"}
+    assert "video" not in fake.tag_ids  # no second parent in lower case
+    assert web.get("/api/tags").json()["recent"] == ["lake", "dog", "Trip"]
+    assert {t["short"] for t in web.get(f"/api/videos/{v}/tags").json()} == {"dog", "videogames", "Trip", "lake"}
 
 
 def test_status_tags_follow_the_review(svc, fake, clip, web):
@@ -279,7 +295,7 @@ def test_renaming_a_status_tag_moves_its_videos(svc, fake, clip, web):
     tag_settings(web, to_review="")  # blank: don't use this one
     svc._sync_tags()
     assert fake.tags_on(v) == set()
-    r = web.put("/api/settings/tags", json={"mode": "on", "names": {**NAMES, "done": "Transcript/To Review"}})
+    r = web.put("/api/settings/tags", json={"mode": "on", "names": {**NAMES, "done": "Transcript/To Review"}, "parent": ""})
     assert r.status_code == 400
 
 

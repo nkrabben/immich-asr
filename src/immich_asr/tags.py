@@ -44,12 +44,17 @@ class Tagger:
         saved = self.store.settings()
         return {k: saved.get(f"tag_{k}", default) for k, default in DEFAULT_NAMES.items()}
 
-    def configure(self, mode: Mode, names: dict[Status, str]) -> None:
+    @property
+    def parent(self) -> str:
+        """Your own tags are limited to the ones under this tag. Empty: all of them."""
+        return self.store.settings().get("tag_parent", "")
+
+    def configure(self, mode: Mode, names: dict[Status, str], parent: str) -> None:
         cleaned = {k: clean(names[k]) for k in DEFAULT_NAMES}
         used = [n for n in cleaned.values() if n]
         if len(used) != len(set(used)):
             raise ValueError("Two status tags can't have the same name")
-        self.store.set(tag_mode=mode, **{f"tag_{k}": n for k, n in cleaned.items()})
+        self.store.set(tag_mode=mode, tag_parent=clean(parent), **{f"tag_{k}": n for k, n in cleaned.items()})
 
     # ---- status tags --------------------------------------------------------------
 
@@ -101,22 +106,33 @@ class Tagger:
         with self.store.tx() as c:
             applied = {r["tag_id"]: r for r in c.execute("SELECT * FROM applied_tags WHERE video_id = ?", (video_id,))}
         return [
-            {"id": i, "name": name, "removable": i in applied and bool(applied[i]["ours"]) and applied[i]["kind"] == "own"}
+            {"id": i, "name": name, "short": self._short(name), "removable": i in applied and bool(applied[i]["ours"]) and applied[i]["kind"] == "own"}
             for name, i in sorted(api.asset_tags(video_id).items())
         ]
 
-    def choices(self, api: ImmichAPI) -> dict[str, list[str]]:
+    def _short(self, name: str) -> str:
+        """Without the parent, which would only repeat itself on every tag."""
+        prefix = f"{self.parent}/"
+        return name[len(prefix) :] if self.parent and name.lower().startswith(prefix) else name
+
+    def choices(self, api: ImmichAPI) -> dict:
         """Tags to pick from, without the automatic ones. `recent` is what was last added here."""
+        parent = self.parent
         automatic = set(self.names().values())
-        names = sorted((n for n in api.tags() if n not in automatic), key=str.lower)
+        names = sorted((n for n in api.tags() if n not in automatic
+                        and (not parent or n.lower().startswith(f"{parent}/"))), key=str.lower)
         with self.store.tx() as c:
             rows = c.execute("SELECT name FROM tag_log WHERE action = 'add' GROUP BY name ORDER BY max(id) DESC").fetchall()
-        return {"all": names, "recent": [r["name"] for r in rows if r["name"] in names][:8]}
+        recent = [r["name"] for r in rows if r["name"] in names][:8]
+        return {"parent": parent, "all": [self._short(n) for n in names], "recent": [self._short(n) for n in recent]}
 
     def add_own(self, api: ImmichAPI, video_id: str, name: str) -> str:
+        """`name` is relative to the parent, if there is one."""
         name = clean(name)
         if not name:
             raise ValueError("Type a tag name")
+        if (parent := self.parent) and not name.startswith(f"{parent}/"):
+            name = f"{parent}/{name}"
         with self.lock:
             existing = api.tags()
             tag_id = self._resolve(api, name, existing)
@@ -169,8 +185,11 @@ class Tagger:
         for other, tag_id in existing.items():
             if other.lower() == name:
                 return tag_id
-        existing[name] = api.upsert_tag(name)
-        return existing[name]
+        # New, but maybe under a tag that exists with capitals: don't start a second "people" beside "People".
+        above = max((n for n in existing if name.startswith(f"{n.lower()}/")), key=len, default="")
+        path = above + name[len(above) :]
+        existing[path] = api.upsert_tag(path)
+        return existing[path]
 
     def _add(self, api: ImmichAPI, video_id: str, tag_id: str, name: str, kind: str) -> None:
         added = api.tag(tag_id, video_id)

@@ -5,7 +5,7 @@
 
   type Names = { to_review: string; done: string; no_speech: string };
   type Tags = {
-    mode: TagMode; names: Names; pending: number;
+    mode: TagMode; names: Names; parent: string; pending: number;
     preview: { video_id: string; file_name: string; add: string; remove: { name: string; ours: boolean }[] }[];
     log: { at: string; action: 'add' | 'remove'; name: string; video_id: string; file_name: string | null }[];
   };
@@ -19,17 +19,19 @@
   let tags = $state<Tags | null>(null);
   let mode = $state<TagMode>('off');
   let names = $state<Names>({ to_review: '', done: '', no_speech: '' });
+  let parent = $state('');
   let conn = $state({ immich_url: '', immich_public_url: '', has_key: false });
   let key = $state('');
   let busy = $state(false);
   let error = $state({ tags: '', conn: '' });
 
-  const changed = $derived(tags && (mode !== tags.mode || labels.some(([k]) => names[k] !== tags!.names[k])));
+  const changed = $derived(tags && (mode !== tags.mode || parent !== tags.parent || labels.some(([k]) => names[k] !== tags!.names[k])));
 
   function show(t: Tags) {
     tags = t;
     mode = t.mode;
     names = { ...t.names };
+    parent = t.parent;
   }
 
   onMount(async () => {
@@ -55,7 +57,7 @@
   const saveTags = (e: Event) => {
     e.preventDefault();
     attempt('tags', async () => {
-      show(await api.put<Tags>('/api/settings/tags', { mode, names }));
+      show(await api.put<Tags>('/api/settings/tags', { mode, names, parent }));
       toast('Saved');
       refresh();
     });
@@ -95,12 +97,16 @@
 {:else}
 <div class="stack">
   <form class="card stack" onsubmit={saveTags}>
-    <h1>Status tags in Immich</h1>
-    <p class="muted small">Added by the app as you work. Tags you pick yourself while proofreading are always added right away.</p>
+    <h1>Tags in Immich</h1>
+    <h2>Your own tags</h2>
+    <label class="field"><span>Parent tag</span><input bind:value={parent} placeholder="Any tag" autocapitalize="none" autocomplete="off" /></label>
+    <p class="muted small">While proofreading, only tags under this one are offered, and new ones are created in it. Leave it empty to use all your tags. Changing it doesn't touch tags already on videos.</p>
+    <h2>Status tags</h2>
+    <p class="muted small">Added by the app as you work.</p>
     {#each modes as [value, label, about]}
       <label class="mode"><input type="radio" name="mode" {value} bind:group={mode} /><span><b>{label}</b><br /><span class="muted small">{about}</span></span></label>
     {/each}
-    <h2>Tag names</h2>
+    <h2>Status tag names</h2>
     <p class="muted small">Use / for levels. Saved in lower case. Leave one empty to not use it. After a rename, videos move to the new tag, and the old one stays in Immich, empty.</p>
     {#each labels as [k, label]}
       <label class="field"><span>{label}</span><input bind:value={names[k]} autocapitalize="none" autocomplete="off" /></label>
