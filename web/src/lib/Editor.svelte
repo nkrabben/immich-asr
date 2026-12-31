@@ -9,7 +9,7 @@
   let { id, startAt }: { id: string; startAt: number | null } = $props();
 
   const UNSURE = 0.5;
-  const NUDGE = 0.5;
+  const NUDGE = 0.1;
   const SPEEDS = [1, 1.25, 1.5, 0.75];
 
   let video = $state<Video | null>(null);
@@ -215,6 +215,31 @@
     base = { ...base!, start: next[editing].start, end: next[editing].end };
   }
 
+  const nudge = (edge: 'start' | 'end', by: number) => editing >= 0 && moveEdge(edge, cues[editing][edge] + by);
+
+  /** One step per tap, and more while held down. */
+  const holdable = (step: () => void) => (button: HTMLButtonElement) => {
+    let wait: ReturnType<typeof setTimeout>;
+    let held = false;
+    const again = () => {
+      held = true;
+      step();
+      wait = setTimeout(again, 100);
+    };
+    const release = () => clearTimeout(wait);
+    button.onpointerdown = () => {
+      held = false;
+      wait = setTimeout(again, 400);
+    };
+    button.onpointerup = button.onpointerleave = button.onpointercancel = release;
+    button.oncontextmenu = (e) => e.preventDefault(); // a long press on a phone
+    button.onclick = () => {
+      if (!held) step(); // letting go after a hold is a click too
+      held = false;
+    };
+    return release;
+  };
+
   function splitHere() {
     const at = field?.selectionStart ?? 0;
     // Positions are in the draft; the saved text has single spaces.
@@ -378,9 +403,9 @@
             {#each [['start', 'Start'], ['end', 'End']] as const as [edge, label]}
               <div class="time-row" role="group" aria-label={label}>
                 <span>{label}</span>
-                <button aria-label="{label} half a second earlier" onclick={() => moveEdge(edge, cue[edge] - NUDGE)}>−½</button>
+                <button aria-label="{label} a tenth earlier" {@attach holdable(() => nudge(edge, -NUDGE))}>−0.1</button>
                 <output>{precise(cue[edge])}</output>
-                <button aria-label="{label} half a second later" onclick={() => moveEdge(edge, cue[edge] + NUDGE)}>+½</button>
+                <button aria-label="{label} a tenth later" {@attach holdable(() => nudge(edge, NUDGE))}>+0.1</button>
                 {#if !video.removed}<button aria-label="{label} where the video is now" onclick={() => moveEdge(edge, time)}>Now</button>{/if}
               </div>
             {/each}
@@ -455,7 +480,7 @@
   .edit { margin: .4rem 0; padding: .6rem; }
   .time-row { display: flex; align-items: center; gap: .4rem; margin-bottom: .5rem; }
   .time-row > span { width: 2.6rem; }
-  .time-row button { padding: 0 .9rem; }
+  .time-row button { padding: 0 .8rem; user-select: none; -webkit-user-select: none; touch-action: manipulation; }
   .time-row output { min-width: 4.4rem; text-align: center; font-variant-numeric: tabular-nums; }
   textarea { width: 100%; resize: vertical; margin-bottom: .5rem; line-height: 1.45; }
   footer { border-top: 1px solid var(--border); background: var(--bg); padding-bottom: env(safe-area-inset-bottom); }

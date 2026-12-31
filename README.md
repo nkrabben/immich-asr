@@ -50,8 +50,8 @@ The Immich addresses and key can also be changed in Settings, which wins over
 ## Proofreading
 
 - Tap a line to play it. The pencil (or `e`) edits it, `Enter` saves and `Esc` cancels.
-- While editing a line, move its start or end by half a second, or to where the video
-  is now. Times are kept to a hundredth of a second.
+- While editing a line, move its start or end by a tenth of a second (hold to keep going),
+  or to where the video is now. Times are kept to a hundredth of a second.
 - The bin deletes a line, and Undo brings it back. A video with every line deleted
   counts as no speech.
 - Dotted words are ones the model was unsure of. It can also be wrong and sure.

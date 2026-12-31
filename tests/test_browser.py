@@ -300,23 +300,24 @@ def test_adjust_line_times(page, site):
     page.wait_for_function("document.querySelector('video').readyState >= 1")
     page.get_by_role("button", name="Edit line at 0:05").click()
     page.locator("textarea").fill("Bring your jacket, please.")
-    page.get_by_role("button", name="Start half a second earlier").click()
-    expect(page.locator("output").first).to_have_text("0:04.50")
-    page.get_by_role("button", name="End half a second later").click()
+    page.get_by_role("button", name="Start a tenth earlier").click()
+    expect(page.locator("output").first).to_have_text("0:04.90")
+    page.get_by_role("button", name="End a tenth later").click()
     if SHOTS:
         page.screenshot(path=f"{SHOTS}/times.png")
     saved(page)
     line = cues_of(svc)[1]
-    assert (line["start"], line["end"], line["text"]) == (4.5, 7.0, "Bring your jacket, please.")
+    assert (line["start"], line["end"], line["text"]) == (4.9, 6.6, "Bring your jacket, please.")
     page.locator("textarea").fill("Bring a jacket, please.")  # typing after keeps the new times
     page.get_by_label("Position").fill("4.25")
     page.get_by_role("button", name="Start where the video is now").click()
-    for _ in range(12):  # can't pass the line before it, which starts at 1
-        page.get_by_role("button", name="Start half a second earlier").click()
+    earlier = page.get_by_role("button", name="Start a tenth earlier")
+    earlier.click(delay=5000)  # held down: keeps going, but can't pass the line before it, which starts at 1
+    expect(page.locator("output").first).to_have_text("0:01.00")
     page.get_by_role("button", name="OK", exact=True).click()
     saved(page)
     line = cues_of(svc)[1]
-    assert (line["start"], line["end"], line["text"]) == (1, 7.0, "Bring a jacket, please.")
+    assert (line["start"], line["end"], line["text"]) == (1, 6.6, "Bring a jacket, please.")
     page.get_by_role("button", name="Undo").click()  # the whole edit is one step
     saved(page)
     assert cues_of(svc) == [c.compact() for c in CUES]
