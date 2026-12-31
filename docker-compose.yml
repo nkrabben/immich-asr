@@ -8,7 +8,10 @@ services:
   asr:
     build: .
     image: immich-asr:latest
+    restart: unless-stopped
     env_file: .env
+    ports:
+      - "${ASR_PORT:-8081}:8080"
     # Low priority instead of a hard CPU limit (the default is 1024): it uses idle
     # CPU, and gives way when Immich is busy. Works on any number of cores.
     cpu_shares: 128

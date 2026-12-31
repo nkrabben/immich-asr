@@ -10,3 +10,6 @@ out/
 *.sqlite
 *.log
 tests/
+web/node_modules
+web/.svelte-kit
+web/build

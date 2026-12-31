@@ -1,42 +1,75 @@
 # Immich ASR
 
-Local, CPU-only speech-to-text for the videos in Immich.
-
-**Status: step 1 of 3.** Only the benchmark exists so far.
-
-1. `bench`: try the model on a few real videos (this version)
-2. A worker that transcribes new videos and stores the results
-3. A web page for proofreading and searching transcripts
+Transcribes the videos in Immich on your own CPU, and gives you a page to
+proofread and search the transcripts. English only by default.
 
 - **Where it runs:** on the Immich Docker host, as its own compose project
   attached to Immich's network. It is not part of Immich's compose file.
 - **Reads:** videos through the Immich API. None of Immich's folders or its
   database are mounted or connected.
-- **Writes:** nothing to Immich. Results go to the `asr-data` volume.
+- **Writes:** only tags, only through the API, and only if you switch them on.
+- **State:** SQLite in the `asr-data` volume (`/data/asr.db`). Back this up: your
+  corrections exist nowhere else.
 - **Network:** the model is downloaded once from Hugging Face (about 650 MB, kept
   in the `asr-models` volume). Audio and transcripts never leave the host.
 
 ## Setup
 
-Create an Immich API key (Account Settings → API Keys) with only `asset.read`
-and `asset.view`. Then:
+Create an Immich API key (Account Settings → API Keys) with `asset.read` and
+`asset.view`. For tags, add `tag.read`, `tag.create` and `tag.asset`. Then:
 
 ```bash
 git clone https://github.com/nkrabben/immich-asr.git && cd immich-asr
 cp example.env .env    # then edit .env
-docker compose build
+docker compose up -d --build
+docker compose logs | grep "setup code"
 ```
+
+Open `http://<host>:8081` and choose a password with the setup code.
+
+To update: `git pull && docker compose up -d --build`.
 
 | Variable | Meaning |
 |---|---|
 | `IMMICH_NETWORK` | Immich's Docker network, usually `immich_default` (`docker network ls`) |
+| `ASR_PORT` | port for the web page [`8081`] |
 | `IMMICH_URL` | Immich as seen from this container |
-| `IMMICH_PUBLIC_URL` | the address you open Immich at, for links in the report |
+| `IMMICH_PUBLIC_URL` | the address you open Immich at, for links |
 | `IMMICH_API_KEY` | the key from above |
 | `ASR_CPUS` | transcription threads, at most one per CPU [all CPUs]; runs at low priority, so Immich goes first |
 | `ASR_MEMORY` | memory limit [`3g`] |
+| `ASR_MODEL` | `parakeet-v2` (English) or `parakeet-v3` (25 European languages) [`parakeet-v2`] |
+| `SCAN_MINUTES` | how often to look for new videos [`60`] |
+| `APP_PASSWORD` | sets the login here instead of in the browser; also the way back in if you forget it |
+| `AUTH_DISABLED` | `true` for no login at all, on a trusted network only |
 
-To update: `git pull && docker compose build`.
+The Immich addresses and key can also be changed in Settings, which wins over
+`.env`. A key entered there is stored unencrypted in `/data/asr.db`.
+
+## Proofreading
+
+- Tap a line to play it. The pencil (or `e`) edits it, `Enter` saves and `Esc` cancels.
+- Dotted words are ones the model was unsure of. It can also be wrong and sure.
+- Everything saves by itself. **Done** marks the video proofread and opens the next.
+- The model's own text is never changed. Corrections are stored separately, with
+  dates, and "Go back to the original text" is in the ⋯ menu.
+- Transcripts of videos later deleted from Immich are kept, under "Removed".
+
+Export one video from its ⋯ menu, or everything from Settings: `.vtt`, `.txt`,
+and `.json` with the original text, the corrections, word timings, exact model
+version, and Immich's checksum of the original.
+
+## Tags
+
+Off at first. In Settings, "Dry run" lists what would be tagged, and "On" does it:
+
+- **Status tags** follow each video: `transcript/to review`, `transcript/done` and
+  `transcript/no speech`. You can rename them, or leave one empty to not use it.
+- **Your own tags** can be added while proofreading. New tags are lower case; a tag
+  that already exists is used as it is.
+
+Only tags this app added are ever removed. Settings has a log of every change and
+a button to take them all off again.
 
 ## Benchmark
 
@@ -44,7 +77,8 @@ To update: `git pull && docker compose build`.
 docker compose run --rm -T asr bench > bench.md
 ```
 
-Progress shows in the terminal. `bench.md` gets the speed, peak memory, an
+Optional: try the model on a few videos first. Stop the app while it runs
+(`docker compose stop`) if memory is tight. Progress shows in the terminal. `bench.md` gets the speed, peak memory, an
 estimate for the whole library, and the transcripts with links to each video.
 A copy, plus JSON with word timings and confidence, is kept in
 `/data/bench/` in the `asr-data` volume. `bench.md` holds what people said in
@@ -59,21 +93,24 @@ your videos, so don't commit it.
 
 ## How it works
 
-Immich's playable version of each video is downloaded to a temporary folder and
+Every hour the app lists Immich's videos and starts a separate worker process if
+any are new. Immich's playable version is downloaded to a temporary folder and
 deleted afterwards. Silero VAD finds the speech, NVIDIA Parakeet (int8, through
 [onnx-asr](https://github.com/istupakov/onnx-asr)) transcribes it, and words are
-grouped into caption-sized lines. Model versions are pinned to exact commits and
-recorded with the results, along with Immich's checksum of the original.
+grouped into caption-sized lines. When the queue is empty the worker exits, which
+gives its memory back. Model versions are pinned to exact commits.
 
 ## Limitations
 
 - Speakers aren't identified.
 - Hidden, trashed and locked videos are skipped.
+- A video that changes in Immich after it was transcribed isn't transcribed again.
 - Immich routes and fields were checked against its API spec for 3.4.1 and 4.0.
 - The models have their own licenses: Parakeet is CC BY 4.0, Silero VAD is MIT.
 
 ## Development
 
 ```bash
-uv run pytest
+(cd web && npm ci && npm run check && npm run build)
+uv run pytest -n 2    # browser tests need a system Chromium and web/build
 ```
