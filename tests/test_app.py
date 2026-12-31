@@ -1,14 +1,17 @@
 import io
 import json
+import os
 import zipfile
 
+import av
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from immich_asr import config, worker
+from immich_asr import cleanup, config, worker
 from immich_asr.immich_api import ImmichAPI
-from immich_asr.service import Service
+from immich_asr.audio import read_audio
+from immich_asr.service import Service, sound_copy
 from immich_asr.speakers import find_turns, group
 from immich_asr.store import Conflict, Store
 from immich_asr.transcribe import Cue, Word
@@ -530,3 +533,94 @@ def test_order_and_paging(svc, fake, clip, web):
     after = lambda v, oldest: svc.store.next_to_review(svc.store.video(v), oldest)  # noqa: E731
     assert (after(two, False), after(one, False)) == (one, three)  # after the last, back to the top
     assert (after(two, True), after(three, True)) == (three, one)
+
+
+# ---- clearer sound ---------------------------------------------------------------
+
+
+class Cleaning:
+    """Stands in for the cleanup process: working on the first look, finished on the second."""
+
+    returncode = 1
+
+    def __init__(self, finish):
+        self.finish, self.looks, self.stderr = finish, 0, io.StringIO("Traceback...\nRuntimeError: no luck")
+
+    def poll(self):
+        self.looks += 1
+        if self.looks < 2:
+            return None
+        self.finish()
+        return self.returncode
+
+
+def cleans(svc, fake, tmp_path):
+    def start(video_id, sound):
+        def finish():
+            source, dest = tmp_path / "source.mp4", sound_copy(svc.env.data_dir, svc.store.video(video_id), sound)
+            source.write_bytes(fake.files[video_id])
+            dest.parent.mkdir(exist_ok=True)
+            cleanup.clean(source, "level", dest)  # no model needed
+
+        return Cleaning(finish)
+
+    svc._start_cleanup = start
+
+
+def test_a_clearer_copy_is_made_once_and_can_be_played(svc, fake, clip, web, tmp_path):
+    v = ready(svc, fake, clip)
+    cleans(svc, fake, tmp_path)
+    url = f"/api/videos/{v}/stream?sound=denoise"
+    assert web.get(url).status_code == 404
+    states = [web.post(f"/api/videos/{v}/sound/denoise").json()["state"] for _ in range(3)]
+    assert states == ["working", "ready", "ready"]
+    part = web.get(url, headers={"range": "bytes=0-9"})
+    assert part.status_code == 206 and len(part.content) == 10
+    assert web.post(f"/api/videos/{v}/sound/nonsense").status_code == 422
+    sound_copy(svc.env.data_dir, svc.store.video(v), "denoise").unlink()  # to make room; it's just made again
+    assert [web.post(f"/api/videos/{v}/sound/denoise").json()["state"] for _ in range(2)] == ["working", "ready"]
+    fake.videos[v]["checksum"] = "bmV3"  # replaced in Immich
+    svc._scan()
+    assert web.get(url).status_code == 404
+
+
+def test_a_failed_cleanup_says_why_and_can_be_tried_again(svc, fake, clip, web):
+    v = ready(svc, fake, clip)
+    svc._start_cleanup = lambda *_: Cleaning(lambda: None)
+    url = f"/api/videos/{v}/sound/level"
+    assert web.post(url).json()["state"] == "working"
+    assert web.post(url).json() == {"state": "failed", "error": "RuntimeError: no luck"}
+    assert web.post(url).json()["state"] == "working"
+
+
+def test_new_sound_keeps_picture_and_timing(tmp_path):
+    make_video(tmp_path / "a.mp4", audio_delay=1.5, seconds=3)
+    cleanup.clean(tmp_path / "a.mp4", "level", tmp_path / "b.mp4")
+    times, begins = [], []
+    for name in ("a.mp4", "b.mp4"):
+        with av.open(str(tmp_path / name)) as f:
+            times.append([frame.time for frame in f.decode(video=0)])
+        begins.append(int(np.argmax(np.abs(read_audio(tmp_path / name)) > 0.1)))
+    assert times[0] == times[1] and abs(begins[0] - begins[1]) < 160
+    make_video(tmp_path / "silent.mp4", audio=False)
+    with pytest.raises(RuntimeError, match="no sound"):
+        cleanup.clean(tmp_path / "silent.mp4", "level", tmp_path / "c.mp4")
+
+
+def test_quiet_speech_gets_louder():
+    t = np.arange(48_000 * 6) / 48_000
+    quiet = (0.02 * np.sin(2 * np.pi * 300 * t)).astype(np.float32)
+    rumble = (0.02 * np.sin(2 * np.pi * 20 * t)).astype(np.float32)
+    out = cleanup.level(quiet + rumble, 48_000)
+    spectrum = np.abs(np.fft.rfft(out))
+    assert len(out) == len(quiet) and out.std() > 4 * quiet.std()
+    assert spectrum[300 * 6] > 10 * spectrum[20 * 6]
+
+
+def test_old_copies_make_room(tmp_path, monkeypatch):
+    monkeypatch.setattr(cleanup, "CACHE_BYTES", 25)
+    for n in range(4):
+        (tmp_path / f"{n}.mp4").write_bytes(b"0123456789")
+        os.utime(tmp_path / f"{n}.mp4", (n, n))
+    cleanup.make_room(tmp_path)
+    assert sorted(f.name for f in tmp_path.iterdir()) == ["2.mp4", "3.mp4"]

@@ -66,6 +66,21 @@ Export one video from its ⋯ menu, or everything from Settings: `.vtt`, `.txt`,
 and `.json` with the original text, the corrections, word timings, exact model
 version, and Immich's checksum of the original.
 
+## Clearer sound
+
+Three buttons under the player change what you hear while proofreading:
+
+- **Original**
+- **Even volume** cuts low rumble and brings up quiet voices.
+- **Less noise** also takes out noise such as fans, traffic and wind. It can make
+  voices sound thinner, and does little about music or other people talking.
+
+The first time, the app makes a copy of the video with the new sound, and the current
+sound plays on until it's ready. Even volume takes seconds. Less noise took about 5
+seconds per minute of video in tests, and longer while videos are being transcribed.
+Copies are kept in the `asr-data` volume, up to about 2 GB; the ones used longest ago
+go first. Nothing changes in Immich, and the transcript stays as it is.
+
 ## Speakers
 
 After transcribing, the app compares the voice of each line and groups the ones that
@@ -127,7 +142,8 @@ gives its memory back. Model versions are pinned to exact commits.
 - A video that changes in Immich after it was transcribed isn't transcribed again.
 - Immich routes and fields were checked against its API spec for 3.4.1 and 4.0.
 - The models have their own licenses: Parakeet is CC BY 4.0, Silero VAD
-  is MIT, and 3D-Speaker is Apache 2.0.
+  is MIT, 3D-Speaker is Apache 2.0, and GTCRN
+  (noise removal) is MIT.
 
 ## Development
 

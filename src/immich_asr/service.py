@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import httpx
 
@@ -27,8 +30,19 @@ def start_worker() -> subprocess.Popen:
     return subprocess.Popen([sys.executable, "-m", "immich_asr.cli", "worker"])
 
 
+def sound_copy(data_dir: Path, video: sqlite3.Row, sound: str) -> Path:
+    """Where the copy of a video with cleaned-up sound goes. A changed video gets a new one."""
+    version = hashlib.sha1(video["checksum"].encode()).hexdigest()[:10]
+    return data_dir / "sounds" / f"{video['id']}-{version}-{sound}.mp4"
+
+
+def start_cleanup(video_id: str, sound: str) -> subprocess.Popen:
+    return subprocess.Popen([sys.executable, "-m", "immich_asr.cli", "clean", video_id, sound], stderr=subprocess.PIPE, text=True)
+
+
 class Service:
-    def __init__(self, cfg: Config, client: httpx.Client | None = None, start_worker=start_worker):
+    def __init__(self, cfg: Config, client: httpx.Client | None = None, start_worker=start_worker,
+                 start_cleanup=start_cleanup):
         self.env = cfg
         self.store = Store(cfg.data_dir / "asr.db")
         self.tagger = Tagger(self.store)
@@ -40,6 +54,9 @@ class Service:
         self.next_scan = datetime.now(UTC)
         self._start_worker = start_worker
         self._proc: subprocess.Popen | None = None
+        self._start_cleanup = start_cleanup
+        self._cleaning: dict[tuple[str, str], subprocess.Popen] = {}
+        self._cleaning_lock = threading.Lock()
         self._hold = False  # after a problem that isn't one video's fault, wait for the next scan
         self._next_tags = 0.0
         self._stop = threading.Event()
@@ -69,12 +86,33 @@ class Service:
         if self._proc:
             self._proc.terminate()  # the video it was on is picked up again at the next start
             self._proc.wait(timeout=5)
+        for proc in self._cleaning.values():
+            proc.terminate()
 
     def scan_soon(self) -> None:
         self._scan_now.set()
 
     def tags_soon(self) -> None:
         self._next_tags = 0
+
+    def sound(self, video: sqlite3.Row, sound: str) -> dict:
+        """Make a cleaned-up copy to listen to if there isn't one yet, and say how that's going."""
+        key = (video["id"], sound)
+        if sound_copy(self.env.data_dir, video, sound).exists():
+            self._cleaning.pop(key, None)  # or it would count as failed once the copy has made room for others
+            return {"state": "ready"}
+        with self._cleaning_lock:
+            proc = self._cleaning.get(key)
+            if proc is None:
+                proc = self._cleaning[key] = self._start_cleanup(*key)
+            if proc.poll() is None:
+                return {"state": "working"}
+            del self._cleaning[key]  # so asking again tries again
+        if sound_copy(self.env.data_dir, video, sound).exists():
+            return {"state": "ready"}
+        lines = proc.stderr.read().strip().splitlines() if proc.stderr else []
+        log.error("cleaning up the sound of %s failed: %s", video["id"], "\n".join(lines[-20:]))
+        return {"state": "failed", "error": lines[-1][:300] if lines else f"stopped with code {proc.returncode}"}
 
     def _loop(self) -> None:
         while not self._stop.is_set():

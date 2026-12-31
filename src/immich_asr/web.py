@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field, model_validator
 from . import auth, config
 from .export import export, file_name
 from .immich_api import ImmichAPI, ImmichError
-from .service import Service
+from .service import Service, sound_copy
 from .store import VIEWS, Conflict
 from .tags import Mode
 
@@ -199,9 +199,24 @@ def retry(v: Video, svc: Svc) -> dict:
     return {"ok": True}
 
 
+Sound = Literal["level", "denoise"]
+
+
+@router.post("/videos/{video_id}/sound/{sound}")
+def make_sound(v: Video, sound: Sound, svc: Svc) -> dict:
+    """Ask again until it's ready."""
+    return svc.sound(v, sound)
+
+
 @router.get("/videos/{video_id}/stream")
-def stream(v: Video, svc: Svc, range: Annotated[str | None, Header()] = None) -> Response:
+def stream(v: Video, svc: Svc, range: Annotated[str | None, Header()] = None, sound: Sound | None = None) -> Response:
     """The video, by way of this app, so the API key never reaches the browser."""
+    if sound:
+        path = sound_copy(svc.env.data_dir, v, sound)
+        if not path.exists():
+            raise HTTPException(404, "That sound has to be made first")
+        path.touch()  # the ones used last are kept longest
+        return FileResponse(path, media_type="video/mp4")
     upstream = svc.api.stream(v["id"], range)
     if upstream.is_error and upstream.status_code != 416:
         upstream.close()

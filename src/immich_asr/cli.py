@@ -12,6 +12,9 @@ def main() -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("serve", help="run the web app and transcribe new videos")
     commands.add_parser("worker", help="transcribe what is waiting, then exit (serve starts this itself)")
+    c = commands.add_parser("clean", help="make a copy of a video with clearer sound (serve starts this itself)")
+    c.add_argument("video_id")
+    c.add_argument("sound", choices=["level", "denoise"])
     b = commands.add_parser("bench", help="transcribe a few videos and report speed, memory and text")
     b.add_argument("--limit", type=int, default=10, help="how many videos [%(default)s]")
     b.add_argument("--min-seconds", type=float, default=10, help="skip shorter videos [%(default)s]")
@@ -26,9 +29,13 @@ def main() -> int:
             from .web import main as serve
 
             return serve()
+        logging.getLogger("httpx").setLevel(logging.WARNING)
+        if args.command == "clean":
+            from .cleanup import main as clean
+
+            return clean(args.video_id, args.sound)
         from .worker import main as work
 
-        logging.getLogger("httpx").setLevel(logging.WARNING)
         return work()
 
     cfg = config.load()

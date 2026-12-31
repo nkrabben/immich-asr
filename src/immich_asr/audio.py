@@ -10,12 +10,12 @@ import numpy as np
 SAMPLE_RATE = 16_000
 
 
-def read_audio(path: Path) -> np.ndarray | None:
-    """Mono 16 kHz float32 samples, aligned to the video's clock. None if there is no audio."""
+def read_audio(path: Path, rate: int = SAMPLE_RATE) -> np.ndarray | None:
+    """Mono float32 samples, aligned to the video's clock. None if there is no audio."""
     with av.open(str(path)) as container:
         if not container.streams.audio:
             return None
-        resampler = av.AudioResampler(format="flt", layout="mono", rate=SAMPLE_RATE)
+        resampler = av.AudioResampler(format="flt", layout="mono", rate=rate)
         chunks: list[np.ndarray] = []
         first_time: float | None = None
         for frame in container.decode(audio=0):
@@ -28,4 +28,4 @@ def read_audio(path: Path) -> np.ndarray | None:
         # Audio can start later than the picture. Pad, or every caption would be early by that much.
         start = (container.start_time or 0) / av.time_base
         delay = max(0.0, (first_time or 0.0) - start)
-        return np.concatenate([np.zeros(round(delay * SAMPLE_RATE), np.float32), *chunks]).astype(np.float32)
+        return np.concatenate([np.zeros(round(delay * rate), np.float32), *chunks]).astype(np.float32)

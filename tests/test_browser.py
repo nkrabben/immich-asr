@@ -15,7 +15,7 @@ from immich_asr.service import Service
 from immich_asr.transcribe import Cue, Word
 from immich_asr.web import WEB_BUILD, create_app
 from tests.fake_immich import KEY, FakeImmich
-from tests.test_app import voices, work
+from tests.test_app import Cleaning, cleans, voices, work
 from tests.test_immich_asr import make_video
 
 SHOTS = os.environ.get("SHOTS")  # a folder, to look at the result
@@ -460,3 +460,29 @@ def test_long_list_keeps_its_place(page, site):
         page.screenshot(path=f"{SHOTS}/order.png")
     page.reload()
     expect(rows.first).to_contain_text("Jan 1, 2023")
+
+
+def test_changing_the_sound_keeps_the_place(page, site, tmp_path):
+    _, svc, fake = site
+    cleans(svc, fake, tmp_path)
+    open_video(page)
+    page.get_by_role("button", name="Speed 1").click()
+    page.locator("[data-line='2'] .words").click()
+    page.wait_for_function("document.querySelector('video').currentTime > 9.1")
+    page.get_by_role("radio", name="Less noise").click()
+    expect(page.get_by_text("Preparing…")).to_be_visible()
+    expect(page.get_by_role("radio", name="Less noise")).to_be_checked()
+    page.wait_for_function("""() => { const v = document.querySelector('video');
+        return v.src.includes('sound=denoise') && v.currentTime > 9.1 && v.currentTime < 25 && !v.paused && v.playbackRate === 1.25 }""")
+    if SHOTS:
+        page.screenshot(path=f"{SHOTS}/sound.png")
+    assert page.evaluate("document.documentElement.scrollWidth") <= 390
+    page.get_by_role("button", name="Pause").click()
+    page.get_by_role("radio", name="Original").click()
+    page.wait_for_function("""() => { const v = document.querySelector('video');
+        return !v.src.includes('sound') && v.currentTime > 9.1 && v.paused }""")
+
+    svc._start_cleanup = lambda *_: Cleaning(lambda: None)
+    page.get_by_role("radio", name="Even volume").click()
+    expect(page.get_by_text("Couldn't change the sound: RuntimeError: no luck")).to_be_visible()
+    expect(page.get_by_role("radio", name="Original")).to_be_checked()

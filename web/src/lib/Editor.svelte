@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import { beforeNavigate, goto } from '$app/navigation';
   import { api, clock, precise, type ApiError, type Cue, type Video } from './api';
   import { current, insertAt, mergeNext, remove, setSpeaker, setText, setTime, split, type Scope } from './cues';
@@ -129,6 +129,51 @@
 
   function nextSpeed() {
     speed = SPEEDS[(SPEEDS.indexOf(speed) + 1) % SPEEDS.length];
+  }
+
+  // ---- which sound to hear ----------------------------------------------------------
+
+  type Sound = '' | 'level' | 'denoise';
+  const SOUNDS: [Sound, string][] = [['', 'Original'], ['level', 'Even volume'], ['denoise', 'Less noise']];
+  let sound = $state<Sound>('');
+  let making = $state<Sound>(''); // being prepared; the current sound plays on meanwhile
+  let goTo = untrack(() => startAt); // where to be once the video has loaded
+  let playOn = false;
+  let gone = false;
+
+  async function listen(to: Sound) {
+    making = to;
+    try {
+      while (to) {
+        const r = await api.post<{ state: string; error?: string }>(`/api/videos/${id}/sound/${to}`);
+        if (gone || making !== to) return; // they picked another meanwhile
+        if (r.state === 'failed') throw new Error(r.error);
+        if (r.state === 'ready') break;
+        await new Promise((go) => setTimeout(go, 1000));
+        if (gone || making !== to) return;
+      }
+      making = '';
+      if (to === sound || !player) return;
+      if (player.readyState) {
+        goTo = player.currentTime;
+        playOn = !player.paused;
+      }
+      player.defaultPlaybackRate = speed; // what a new source starts at
+      sound = to;
+      playError = false;
+    } catch (e: any) {
+      if (gone || making !== to) return;
+      making = '';
+      toast(`Couldn't change the sound: ${e.message}`);
+    }
+  }
+
+  function loaded() {
+    if (!player) return;
+    if (goTo !== null) player.currentTime = time = goTo;
+    goTo = null;
+    if (playOn) player.play().catch(() => {});
+    playOn = false;
   }
 
   // ---- editing one line --------------------------------------------------------------
@@ -390,6 +435,7 @@
     document.addEventListener('visibilitychange', hidden);
     window.addEventListener('pagehide', leave);
     return () => {
+      gone = true;
       document.removeEventListener('visibilitychange', hidden);
       window.removeEventListener('pagehide', leave);
       clearTimeout(draftTimer);
@@ -430,8 +476,8 @@
         <p class="pad muted">This video is no longer in Immich. Its transcript is kept here.</p>
       {:else}
         <!-- svelte-ignore a11y_media_has_caption -->
-        <video bind:this={player} bind:paused bind:playbackRate={speed} src="/api/videos/{id}/stream" bind:duration={length} playsinline preload="metadata"
-          onclick={toggle} onloadedmetadata={() => startAt !== null && seek(startAt)}
+        <video bind:this={player} bind:paused bind:playbackRate={speed} src="/api/videos/{id}/stream{sound && `?sound=${sound}`}" bind:duration={length} playsinline preload="metadata"
+          onclick={toggle} onloadedmetadata={loaded}
           onplay={() => requestAnimationFrame(watch)} onseeked={watch} onerror={() => (playError = true)}></video>
         {#if playError}<p class="pad err small">This video can't be played. Immich may be down, or your browser may not support its format.</p>{/if}
         <div class="scrub">
@@ -444,6 +490,12 @@
           <button onclick={() => seek(time - 2)}>−2 s</button>
           <button onclick={toggle}>{paused ? 'Play' : 'Pause'}</button>
           <button onclick={nextSpeed} aria-label="Speed {speed}">{speed}×</button>
+        </div>
+        <div class="sounds" role="radiogroup" aria-label="Sound">
+          {#each SOUNDS as [value, label]}
+            <button role="radio" aria-checked={sound === value} aria-busy={!!value && making === value} onclick={() => listen(value)}>
+              {value && making === value ? 'Preparing…' : label}</button>
+          {/each}
         </div>
       {/if}
     </div>
@@ -535,8 +587,11 @@
   .scrub { display: flex; align-items: center; gap: .7rem; padding: .3rem .9rem 0; }
   .scrub input { flex: 1; min-width: 0; height: 36px; margin: 0; padding: 0; border: none; background: none; accent-color: var(--primary); }
   .scrub span { font-variant-numeric: tabular-nums; white-space: nowrap; }
-  .controls { display: flex; justify-content: center; gap: .5rem; padding: .5rem; border-bottom: 1px solid var(--border); }
+  .controls { display: flex; justify-content: center; gap: .5rem; padding: .5rem .5rem .3rem; }
   .controls button { min-width: 78px; padding: 0 .8rem; }
+  .sounds { display: flex; justify-content: center; gap: .4rem; padding: 0 .5rem .5rem; border-bottom: 1px solid var(--border); }
+  .sounds button { min-height: 40px; min-width: 104px; padding: 0 .6rem; font-size: .9rem; }
+  .sounds [aria-checked='true'] { background: var(--primary-soft); color: var(--primary); border-color: transparent; font-weight: 600; }
   .lines { overflow-y: auto; padding: .5rem; overscroll-behavior: contain; }
   .note { margin: .3rem .5rem; }
   .who { min-height: 40px; padding: 0 .5rem; margin-top: .3rem; font-weight: 600; color: var(--primary); border-radius: 10px; max-width: 100%; white-space: normal; text-align: left; overflow-wrap: anywhere; }
@@ -561,6 +616,6 @@
     .editor { grid-template: auto minmax(0, 1fr) auto / minmax(0, 1fr) minmax(0, 1fr); }
     header, footer { grid-column: 1 / -1; }
     video { height: auto; max-height: 65dvh; }
-    .controls { border: none; }
+    .sounds { border: none; }
   }
 </style>
