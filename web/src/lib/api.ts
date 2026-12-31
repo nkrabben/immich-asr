@@ -20,7 +20,8 @@ async function req<T>(method: string, path: string, body?: unknown, keepalive = 
   }
   const data = await r.json().catch(() => null);
   if (!r.ok) {
-    if (r.status === 401) window.dispatchEvent(new CustomEvent('asr:unauthorized'));
+    // Not for the login form itself: a wrong password isn't a lost session.
+    if (r.status === 401 && path !== '/api/login' && path !== '/api/setup') window.dispatchEvent(new CustomEvent('asr:unauthorized'));
     throw new ApiError(r.status, typeof data?.detail === 'string' ? data.detail : `HTTP ${r.status}`);
   }
   return data as T;
