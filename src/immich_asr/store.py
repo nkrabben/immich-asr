@@ -199,6 +199,11 @@ class Store:
                 (f"Interrupted {MAX_ATTEMPTS} times", MAX_ATTEMPTS),
             )
             c.execute("UPDATE videos SET state = 'waiting' WHERE state = 'working'")
+            # Emptied by an earlier version, which left them in review.
+            c.execute(
+                """UPDATE videos SET state = 'no_speech' WHERE state = 'ready' AND '[]' =
+                       (SELECT cues FROM revisions WHERE video_id = videos.id ORDER BY id DESC LIMIT 1)"""
+            )
 
     def retry(self, video_id: str | None = None) -> int:
         with self.tx(write=True) as c:
@@ -307,9 +312,10 @@ class Store:
             c.execute(
                 """UPDATE videos SET version = version + 1,
                        review = CASE review WHEN 'unreviewed' THEN 'in_progress' ELSE review END,
-                       state = CASE WHEN state = 'no_speech' AND ? THEN 'ready' ELSE state END
+                       state = ?
                    WHERE id = ?""",
-                (bool(cues), video_id),
+                # Deleting every line is how you say there was no speech after all.
+                ("ready" if cues else "no_speech", video_id),
             )
             _index(c, video_id, cues)
             return base_version + 1

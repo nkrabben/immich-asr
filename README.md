@@ -50,7 +50,8 @@ The Immich addresses and key can also be changed in Settings, which wins over
 ## Proofreading
 
 - Tap a line to play it. The pencil (or `e`) edits it, `Enter` saves and `Esc` cancels.
-- The bin deletes a line, and Undo brings it back.
+- The bin deletes a line, and Undo brings it back. A video with every line deleted
+  counts as no speech.
 - Dotted words are ones the model was unsure of. It can also be wrong and sure.
 - Everything saves by itself. **Done** marks the video proofread and opens the next.
 - The model's own text is never changed. Corrections are stored separately, with

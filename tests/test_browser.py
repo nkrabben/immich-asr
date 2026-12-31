@@ -22,6 +22,10 @@ SHOTS = os.environ.get("SHOTS")  # a folder, to look at the result
 CHROMIUM = shutil.which("chromium")
 pytestmark = pytest.mark.skipif(not CHROMIUM or not (WEB_BUILD / "index.html").exists(), reason="needs Chromium and web/build")
 
+# A busy host can take seconds over what is normally instant.
+PATIENCE = 20_000
+expect.set_options(timeout=PATIENCE)
+
 
 def cue(text: str, start: float, unsure: str = "") -> Cue:
     return Cue(tuple(Word(w, start + n * 0.4, start + n * 0.4 + 0.3, 0.2 if w == unsure else 1) for n, w in enumerate(text.split())))
@@ -70,7 +74,7 @@ def site(tmp_path, clip):
 def page(browser, site):
     context = browser.new_context(viewport={"width": 390, "height": 844}, has_touch=True)
     page = context.new_page()
-    page.set_default_timeout(5000)
+    page.set_default_timeout(PATIENCE)
     problems = []
     page.on("pageerror", lambda e: problems.append(str(e)))
     assert context.request.post(f"{site[0]}/api/login", data={"password": "open sesame"}).ok

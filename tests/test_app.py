@@ -191,6 +191,35 @@ def test_lines_can_be_written_where_no_speech_was_found(svc, fake, clip, web):
     assert svc.store.counts()["in_progress"] == 1
 
 
+def test_deleting_every_line_means_no_speech(svc, fake, clip, web):
+    v = ready(svc, fake, clip)
+    tag_settings(web)
+    svc._sync_tags()
+
+    def save(cues):
+        version = web.get(f"/api/videos/{v}").json()["version"]
+        assert web.put(f"/api/videos/{v}/transcript", json={"version": version, "cues": cues}).status_code == 200
+        svc._sync_tags()
+
+    save([])
+    assert svc.store.counts()["no_speech"] == 1 and fake.tags_on(v) == {"transcript/no speech"}
+    web.put(f"/api/videos/{v}/review", json={"review": "done"})
+    svc._sync_tags()
+    assert fake.tags_on(v) == {"transcript/no speech"}
+    web.put(f"/api/videos/{v}/review", json={"review": "in_progress"})
+    save([{"start": 1, "end": 2, "text": "Back again"}])  # what Undo does
+    assert svc.store.counts()["in_progress"] == 1 and fake.tags_on(v) == {"transcript/to review"}
+
+
+def test_videos_emptied_by_an_older_version_are_fixed_at_startup(svc, fake, clip):
+    v, other = ready(svc, fake, clip), ready(svc, fake, clip, "b.mp4")
+    svc.store.save(v, [], svc.store.video(v)["version"])
+    with svc.store.tx(write=True) as c:
+        c.execute("UPDATE videos SET state = 'ready'")
+    svc.store.recover()
+    assert (svc.store.video(v)["state"], svc.store.video(other)["state"]) == ("no_speech", "ready")
+
+
 def test_done_leads_to_the_next_video(svc, fake, clip, web):
     a, b = ready(svc, fake, clip, "a.mp4"), ready(svc, fake, clip, "b.mp4")
     assert web.put(f"/api/videos/{a}/review", json={"review": "done"}).json()["next"] == b
