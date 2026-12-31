@@ -269,7 +269,20 @@ def test_own_tags_can_be_limited_to_a_parent(svc, fake, clip, web):
     assert fake.tags_on(v) == {"dog", "videogames", "Video/Trip", "Video/dog", "Video/lake"}
     assert "video" not in fake.tag_ids  # no second parent in lower case
     assert web.get("/api/tags").json()["recent"] == ["lake", "dog", "Trip"]
-    assert {t["short"] for t in web.get(f"/api/videos/{v}/tags").json()} == {"dog", "videogames", "Trip", "lake"}
+    assert [t["short"] for t in web.get(f"/api/videos/{v}/tags").json()] == ["Trip", "dog", "lake"]
+
+
+def test_only_tags_under_the_parent_can_be_edited(svc, fake, clip, web):
+    v = ready(svc, fake, clip)
+    outside, inside, status = (fake.make_tag(n) for n in ("dog", "video/trip", "video/done"))
+    fake.on |= {(outside, v), (inside, v), (status, v)}  # all added in Immich
+    tag_settings(web, "off", parent="video", done="video/done")
+    assert [t["short"] for t in web.get(f"/api/videos/{v}/tags").json()] == ["trip"]
+    for tag in (outside, status):
+        assert web.delete(f"/api/videos/{v}/tags/{tag}").status_code == 400
+    assert web.post(f"/api/videos/{v}/tags", json={"name": "done"}).status_code == 400
+    assert web.delete(f"/api/videos/{v}/tags/{inside}").status_code == 200
+    assert fake.tags_on(v) == {"dog", "video/done"}
 
 
 def test_status_tags_follow_the_review(svc, fake, clip, web):

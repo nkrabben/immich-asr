@@ -100,7 +100,7 @@
     <h1>Tags in Immich</h1>
     <h2>Your own tags</h2>
     <label class="field"><span>Parent tag</span><input bind:value={parent} placeholder="Any tag" autocapitalize="none" autocomplete="off" /></label>
-    <p class="muted small">While proofreading, only tags under this one are offered, and new ones are created in it. Leave it empty to use all your tags. Changing it doesn't touch tags already on videos.</p>
+    <p class="muted small">While proofreading, you see and edit only the tags under this one, and new ones are created in it. Leave it empty to use all your tags. Changing it doesn't touch tags already on videos.</p>
     <h2>Status tags</h2>
     <p class="muted small">Added by the app as you work.</p>
     {#each modes as [value, label, about]}

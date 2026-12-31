@@ -2,7 +2,8 @@
 
 Status tags follow each video by themselves, so they are off until enabled in
 Settings, and "dry_run" shows what they would change. Your own tags are added
-when you pick them. Tags that were on a video before are never removed.
+when you pick them. With a parent tag set, only tags under it can be seen or
+changed. Undo only takes off what this app added.
 """
 
 from __future__ import annotations
@@ -102,12 +103,19 @@ class Tagger:
 
     # ---- the user's own tags --------------------------------------------------------
 
+    def _mine(self, name: str) -> bool:
+        """Is this a tag to show and edit here? Under the parent if there is one, and never a status tag."""
+        parent = self.parent
+        return name.lower() not in self.names().values() and (not parent or name.lower().startswith(f"{parent}/"))
+
     def of_video(self, api: ImmichAPI, video_id: str) -> list[dict]:
         with self.store.tx() as c:
-            applied = {r["tag_id"]: r for r in c.execute("SELECT * FROM applied_tags WHERE video_id = ?", (video_id,))}
+            ours = {r["tag_id"] for r in c.execute("SELECT tag_id FROM applied_tags WHERE video_id = ? AND ours = 1", (video_id,))}
+        # Choosing a parent hands those tags to this app. Without one, it only takes off what it put on.
         return [
-            {"id": i, "name": name, "short": self._short(name), "removable": i in applied and bool(applied[i]["ours"]) and applied[i]["kind"] == "own"}
+            {"id": i, "name": name, "short": self._short(name), "removable": bool(self.parent) or i in ours}
             for name, i in sorted(api.asset_tags(video_id).items())
+            if self._mine(name)
         ]
 
     def _short(self, name: str) -> str:
@@ -117,14 +125,11 @@ class Tagger:
 
     def choices(self, api: ImmichAPI) -> dict:
         """Tags to pick from, without the automatic ones. `recent` is what was last added here."""
-        parent = self.parent
-        automatic = set(self.names().values())
-        names = sorted((n for n in api.tags() if n not in automatic
-                        and (not parent or n.lower().startswith(f"{parent}/"))), key=str.lower)
+        names = sorted(filter(self._mine, api.tags()), key=str.lower)
         with self.store.tx() as c:
             rows = c.execute("SELECT name FROM tag_log WHERE action = 'add' GROUP BY name ORDER BY max(id) DESC").fetchall()
         recent = [r["name"] for r in rows if r["name"] in names][:8]
-        return {"parent": parent, "all": [self._short(n) for n in names], "recent": [self._short(n) for n in recent]}
+        return {"parent": self.parent, "all": [self._short(n) for n in names], "recent": [self._short(n) for n in recent]}
 
     def add_own(self, api: ImmichAPI, video_id: str, name: str) -> str:
         """`name` is relative to the parent, if there is one."""
@@ -133,6 +138,8 @@ class Tagger:
             raise ValueError("Type a tag name")
         if (parent := self.parent) and not name.startswith(f"{parent}/"):
             name = f"{parent}/{name}"
+        if not self._mine(name):
+            raise ValueError("That's a status tag, which the app sets by itself")
         with self.lock:
             existing = api.tags()
             tag_id = self._resolve(api, name, existing)
@@ -142,14 +149,10 @@ class Tagger:
 
     def remove_own(self, api: ImmichAPI, video_id: str, tag_id: str) -> None:
         with self.lock:
-            with self.store.tx() as c:
-                r = c.execute(
-                    "SELECT * FROM applied_tags WHERE video_id = ? AND tag_id = ? AND kind = 'own' AND ours = 1",
-                    (video_id, tag_id),
-                ).fetchone()
-            if not r:
-                raise ValueError("This app didn't add that tag, so remove it in Immich")
-            self._remove(api, video_id, tag_id, r["name"], True)
+            tag = next((t for t in self.of_video(api, video_id) if t["id"] == tag_id), None)
+            if not tag or not tag["removable"]:
+                raise ValueError("This tag can't be removed here, only in Immich")
+            self._remove(api, video_id, tag_id, tag["name"], True)
 
     def undo_all(self, api: ImmichAPI) -> int:
         """Take off every tag this app added, and switch status tags off so they don't come back."""

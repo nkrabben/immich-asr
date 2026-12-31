@@ -254,7 +254,7 @@ def test_parent_tag_limits_the_picker(page, site):
     fake = site[2]
     for name in ("dog", "video/trip"):
         fake.make_tag(name)
-    fake.on.add((fake.tag_ids["dog"], next(iter(fake.videos))))  # outside the parent: another tag
+    fake.on.add((fake.tag_ids["dog"], next(iter(fake.videos))))  # outside the parent: not shown
     page.get_by_role("link", name="Settings").click()
     page.get_by_label("Parent tag").fill("Video")
     page.get_by_role("button", name="Save", exact=True).click()
@@ -267,7 +267,7 @@ def test_parent_tag_limits_the_picker(page, site):
     expect(page.locator(".choices button")).to_have_text(["trip"])
     page.get_by_label("Find or create a tag").fill("dog")
     page.get_by_role("button", name="Create “dog”").click()
-    expect(page.locator(".tag")).to_have_text(["dog", "dog×"])
+    expect(page.locator(".tag")).to_have_text(["dog×"])
     assert "video/dog" in fake.tag_ids
 
 

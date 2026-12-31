@@ -12,8 +12,7 @@
 
   const SHOWN = 40;
   const query = $derived(typed.trim().toLowerCase());
-  // Already on the video. With a parent, a tag outside it can share a name with one inside: that's another tag.
-  const taken = $derived((tags ?? []).filter((t) => !choices.parent || t.short !== t.name).map((t) => t.short));
+  const taken = $derived((tags ?? []).map((t) => t.short));
   // Last used first, then the rest by name; typing narrows it down.
   const matches = $derived(
     [...choices.recent, ...choices.all.filter((n) => !choices.recent.includes(n))].filter((n) => !taken.includes(n) && n.toLowerCase().includes(query))
@@ -61,7 +60,7 @@
       <span class="tag">{t.short}{#if t.removable}<button class="plain" aria-label="Remove {t.short}" disabled={busy}
             onclick={() => attempt(() => api.del(`/api/videos/${id}/tags/${t.id}`))}>×</button>{/if}</span>
     {:else}
-      <span class="muted small">{tags ? 'No tags on this video yet.' : error ? '' : 'Loading…'}</span>
+      <span class="muted small">{tags ? choices.parent ? `No tags in ${choices.parent} on this video yet.` : 'No tags on this video yet.' : error ? '' : 'Loading…'}</span>
     {/each}
   </div>
   {#if error}<p class="err small" role="alert">{error}</p>{/if}
