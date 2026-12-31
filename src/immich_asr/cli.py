@@ -6,6 +6,12 @@ import sys
 from pathlib import Path
 
 
+def thread_count(setting: str | None) -> int:
+    """One per CPU unless set lower: more threads than CPUs only slows it down."""
+    available = len(os.sched_getaffinity(0))
+    return max(1, min(int(setting), available)) if setting else available
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="immich-asr", description="Local speech-to-text for videos in Immich")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -20,7 +26,7 @@ def main() -> int:
     if missing:
         parser.error(f"set {' and '.join(missing)} in .env")
     url = os.environ["IMMICH_URL"]
-    os.nice(10)  # leave the CPU to Immich when it wants it
+    os.nice(10)  # for runs outside Docker; in Docker, cpu_shares does this
 
     # Imported here so --help and setup errors don't wait for the ML libraries.
     from .bench import bench
@@ -35,7 +41,7 @@ def main() -> int:
             limit=args.limit,
             min_seconds=args.min_seconds,
             seed=args.seed,
-            threads=int(os.environ.get("ASR_CPUS") or 3),
+            threads=thread_count(os.environ.get("ASR_CPUS")),
         )
     except ImmichError as e:
         print(f"Immich: {e}", file=sys.stderr)

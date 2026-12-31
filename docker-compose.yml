@@ -9,10 +9,9 @@ services:
     build: .
     image: immich-asr:latest
     env_file: .env
-    environment:
-      ASR_CPUS: ${ASR_CPUS:-3}
-    # Hard limits, so a long transcription can't starve Immich.
-    cpus: ${ASR_CPUS:-3}
+    # Low priority instead of a hard CPU limit (the default is 1024): it uses idle
+    # CPU, and gives way when Immich is busy. Works on any number of cores.
+    cpu_shares: 128
     mem_limit: ${ASR_MEMORY:-3g}
     volumes:
       - asr-data:/data

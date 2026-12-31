@@ -8,6 +8,7 @@ import pytest
 
 from immich_asr.audio import SAMPLE_RATE, read_audio
 from immich_asr.bench import run_one, sample
+from immich_asr.cli import thread_count
 from immich_asr.immich_api import ImmichAPI, ImmichError, Video
 from immich_asr.transcribe import Word, cues_from_words, words_from_tokens
 
@@ -114,3 +115,8 @@ def test_one_broken_video_is_reported_not_raised():
     assert r["status"].startswith("failed")
     r = run_one(api(lambda _: httpx.Response(404, text="gone")), lambda a: [], video())
     assert "404" in r["status"]
+
+
+def test_threads_never_exceed_the_cpus(monkeypatch):
+    monkeypatch.setattr("os.sched_getaffinity", lambda _: {0, 1})
+    assert [thread_count(s) for s in (None, "", "1", "3")] == [2, 2, 1, 2]

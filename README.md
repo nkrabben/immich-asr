@@ -33,7 +33,7 @@ docker compose build
 | `IMMICH_URL` | Immich as seen from this container |
 | `IMMICH_PUBLIC_URL` | the address you open Immich at, for links in the report |
 | `IMMICH_API_KEY` | the key from above |
-| `ASR_CPUS` | CPU limit and thread count [`3`] |
+| `ASR_CPUS` | transcription threads, at most one per CPU [all CPUs]; runs at low priority, so Immich goes first |
 | `ASR_MEMORY` | memory limit [`3g`] |
 
 To update: `git pull && docker compose build`.
