@@ -1,0 +1,31 @@
+# Immich ASR. Runs on the Immich Docker host as its own compose project,
+# attached to Immich's existing network (it is not added to Immich's compose
+# file). It mounts none of Immich's folders: videos come through the API.
+
+name: immich-asr
+
+services:
+  asr:
+    build: .
+    image: immich-asr:latest
+    env_file: .env
+    environment:
+      ASR_CPUS: ${ASR_CPUS:-3}
+    # Hard limits, so a long transcription can't starve Immich.
+    cpus: ${ASR_CPUS:-3}
+    mem_limit: ${ASR_MEMORY:-3g}
+    volumes:
+      - asr-data:/data
+      - asr-models:/models
+    networks:
+      - immich
+
+volumes:
+  asr-data:
+  asr-models:
+
+networks:
+  # Usually immich_default; check with: docker network ls
+  immich:
+    external: true
+    name: ${IMMICH_NETWORK:-immich_default}
