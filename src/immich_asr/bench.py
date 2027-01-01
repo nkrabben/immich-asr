@@ -6,7 +6,6 @@ import json
 import random
 import resource
 import sys
-import tempfile
 import time
 from dataclasses import asdict
 from datetime import UTC, datetime
@@ -55,12 +54,10 @@ def sample(videos: list[Video], limit: int, min_seconds: float, seed: int) -> li
 def run_one(api: ImmichAPI, transcriber: Transcriber, video: Video) -> dict:
     result: dict = {"video": asdict(video), "status": "ok", "audio_seconds": 0.0, "seconds": 0.0, "cues": []}
     try:
-        with tempfile.TemporaryDirectory(prefix="immich-asr-") as tmp:
-            path = Path(tmp) / "video"
-            api.download(video.id, path)
-            # Decoding counts towards speed; the download doesn't.
+        with api.open_video(video.id) as source:
+            # Includes reading the video from Immich: it's decoded as it comes in.
             started = time.perf_counter()
-            audio = read_audio(path)
+            audio = read_audio(source)
         if audio is None:
             return {**result, "status": "no audio track"}
         cues = transcriber(audio)
@@ -87,7 +84,7 @@ def report(info: dict, results: list[dict], public_url: str) -> str:
         f"- Library: {info['library_videos']} videos, {info['library_seconds'] / 3600:.1f} hours",
     ]
     if speed:
-        lines.append(f"- Estimate for all of it: {info['library_seconds'] / speed / 3600:.1f} hours, plus downloads")
+        lines.append(f"- Estimate for all of it: {info['library_seconds'] / speed / 3600:.1f} hours")
     lines += ["", "| Video | Length | Speed | Result |", "|---|---|---|---|"]
     for r in results:
         rate = f"{r['audio_seconds'] / r['seconds']:.1f}x" if r["seconds"] else "-"

@@ -130,8 +130,8 @@ your videos, so don't commit it.
 ## How it works
 
 Every hour the app lists Immich's videos and starts a separate worker process if
-any are new. Immich's playable version is downloaded to a temporary folder and
-deleted afterwards. Silero VAD finds the speech, NVIDIA Parakeet (int8, through
+any are new. The sound is read straight from Immich's playable version, so
+no copy of the video is saved and long videos need no disk space. Silero VAD finds the speech, NVIDIA Parakeet (int8, through
 [onnx-asr](https://github.com/istupakov/onnx-asr)) transcribes it, and words are
 grouped into caption-sized lines. A 3D-Speaker model (CAM++) then compares voices. When the queue is empty the worker exits, which
 gives its memory back. Model versions are pinned to exact commits.

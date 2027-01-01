@@ -19,7 +19,7 @@ import numpy as np
 import onnxruntime as ort
 
 from . import config
-from .audio import SAMPLE_RATE, read_audio
+from .audio import SAMPLE_RATE, Source, only, open_media, read_audio
 from .immich_api import ImmichAPI
 from .service import sound_copy
 from .store import Store
@@ -96,13 +96,14 @@ def _frame(audio: np.ndarray, rate: int, kind: str) -> av.AudioFrame:
     return frame
 
 
-def with_sound(source: Path, audio: np.ndarray, rate: int, dest: Path) -> None:
+def with_sound(source: Source, audio: np.ndarray, rate: int, dest: Path) -> None:
     """The same picture, not re-encoded, with this sound."""
-    with av.open(str(source)) as old, av.open(str(dest), "w", format="mp4", options={"movflags": "+faststart"}) as new:
+    with open_media(source) as old, av.open(str(dest), "w", format="mp4", options={"movflags": "+faststart"}) as new:
         sound = new.add_stream("aac", rate=rate, layout="mono", bit_rate=128_000)
         picture = old.streams.video[0] if old.streams.video else None
         packets = _sound_packets(sound, audio, rate)
         if picture:
+            only(old, picture)
             copy = new.add_stream_from_template(picture)
             if picture.codec_context.name == "hevc":
                 copy.codec_context.codec_tag = "hvc1"  # the only kind Safari plays
@@ -131,7 +132,7 @@ def _sound_packets(stream: av.AudioStream, audio: np.ndarray, rate: int) -> Iter
     yield from stream.encode(None)
 
 
-def clean(source: Path, sound: str, dest: Path) -> None:
+def clean(source: Source, sound: str, dest: Path) -> None:
     rate = SAMPLE_RATE if sound == "denoise" else LISTEN_RATE
     audio = read_audio(source, rate)
     if audio is None:
@@ -159,10 +160,10 @@ def main(video_id: str, sound: str) -> int:
     dest.parent.mkdir(exist_ok=True)
     make_room(dest.parent)  # before, so the new one is never the one to go
     with tempfile.TemporaryDirectory(prefix="making-", dir=dest.parent) as tmp:
-        source, made = Path(tmp) / "video", Path(tmp) / "made"
+        made = Path(tmp) / "made"
         try:
-            ImmichAPI(cfg.immich_url, cfg.immich_api_key).download(video_id, source)
-            clean(source, sound, made)
+            with ImmichAPI(cfg.immich_url, cfg.immich_api_key).open_video(video_id) as source:
+                clean(source, sound, made)
         except Exception as e:
             traceback.print_exc()
             print(getattr(e, "strerror", None) or e, file=sys.stderr)  # the last line is shown in the app

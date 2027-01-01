@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import logging
 import os
-import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -68,11 +67,9 @@ def run(store: Store, api: ImmichAPI, transcribe: Callable[[np.ndarray], list], 
     while video := store.claim():
         log.info("transcribing %s", video["id"])
         try:
-            with tempfile.TemporaryDirectory(prefix="immich-asr-") as tmp:
-                path = Path(tmp) / "video"
-                api.download(video["id"], path)
+            with api.open_video(video["id"]) as source:
                 started = time.perf_counter()
-                audio = read_audio(path)
+                audio = read_audio(source)
             cues = [] if audio is None else [c.compact() for c in transcribe(audio)]
         except ImmichDown as e:
             log.warning("Immich is unreachable, stopping for now: %s", e)
@@ -102,10 +99,8 @@ def run_voices(store: Store, api: ImmichAPI, voice_print: Callable[[np.ndarray],
     while not store.counts()["waiting"] and (video := store.claim_voices()):
         log.info("finding speakers in %s", video["id"])
         try:
-            with tempfile.TemporaryDirectory(prefix="immich-asr-") as tmp:
-                path = Path(tmp) / "video"
-                api.download(video["id"], path)
-                audio = read_audio(path)
+            with api.open_video(video["id"]) as source:
+                audio = read_audio(source)
             turns = [] if audio is None else find_turns(audio, store.cues(video["id"]), voice_print, video["voices_count"])
         except ImmichDown as e:
             log.warning("Immich is unreachable, stopping for now: %s", e)

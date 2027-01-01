@@ -9,7 +9,7 @@ import pytest
 from immich_asr.audio import SAMPLE_RATE, read_audio
 from immich_asr.bench import run_one, sample
 from immich_asr.config import thread_count
-from immich_asr.immich_api import ImmichAPI, ImmichError, Video
+from immich_asr.immich_api import ImmichAPI, ImmichDown, ImmichError, Video
 from immich_asr.transcribe import Word, cues_from_words, words_from_tokens
 
 
@@ -122,3 +122,69 @@ def test_one_broken_video_is_reported_not_raised():
 def test_threads_never_exceed_the_cpus(monkeypatch):
     monkeypatch.setattr("os.sched_getaffinity", lambda _: {0, 1})
     assert [thread_count(s) for s in (None, "", "1", "3")] == [2, 2, 1, 2]
+
+
+def remote(path: Path, drop_every: int = 0, dead_after: int | None = None):
+    """An Immich with this video, and the requests it got. It can lose connections, or go down for good."""
+    data, asked = path.read_bytes(), []
+
+    def handler(r: httpx.Request) -> httpx.Response:
+        start = int(r.headers["range"].removeprefix("bytes=").rstrip("-"))
+        asked.append(start)
+        if dead_after is not None and len(asked) > 1:
+            return httpx.Response(503)
+
+        class Body(httpx.SyncByteStream):
+            def __iter__(self):
+                limit = dead_after if dead_after is not None else drop_every
+                end = min(len(data), start + limit) if limit else len(data)
+                for at in range(start, end, 4096):
+                    yield data[at : min(at + 4096, end)]
+                if end < len(data):
+                    raise httpx.ReadError("connection lost")
+
+        return httpx.Response(206, stream=Body(), headers={"content-range": f"bytes {start}-{len(data) - 1}/{len(data)}"})
+
+    return api(handler), asked
+
+
+def test_audio_read_from_immich_is_the_same_as_from_a_file(tmp_path):
+    make_video(tmp_path / "v.mp4", audio_delay=1.5, seconds=20)  # its index is at the end
+    expected = read_audio(tmp_path / "v.mp4")
+    for drop_every in (0, 20_000):
+        immich, asked = remote(tmp_path / "v.mp4", drop_every)
+        with immich.open_video("a") as source:
+            assert np.array_equal(read_audio(source), expected)
+        assert not drop_every or len(asked) > 3
+
+
+def test_losing_immich_halfway_is_not_a_short_video(tmp_path):
+    make_video(tmp_path / "v.mp4", seconds=20)
+    with av.open(str(tmp_path / "v.mp4")) as old, av.open(
+        str(tmp_path / "fast.mp4"), "w", format="mp4", options={"movflags": "+faststart"}
+    ) as new:  # index first, so decoding gets going before the connection is lost
+        copy = new.add_stream_from_template(old.streams.audio[0])
+        for packet in old.demux(audio=0):
+            if packet.dts is not None:
+                packet.stream = copy
+                new.mux(packet)
+    size = (tmp_path / "fast.mp4").stat().st_size
+    immich, _ = remote(tmp_path / "fast.mp4", dead_after=size // 2)
+    with pytest.raises(ImmichDown), immich.open_video("a") as source:
+        read_audio(source)
+
+
+def test_a_remote_video_reads_like_a_file(tmp_path, monkeypatch):
+    monkeypatch.setattr("immich_asr.immich_api.SKIP_BYTES", 5000)
+    data = bytes(range(256)) * 400
+    (tmp_path / "f").write_bytes(data)
+    immich, asked = remote(tmp_path / "f")
+    with immich.open_video("a") as f:
+        assert f.seek(-10, 2) == len(data) - 10 and f.read(50) == data[-10:] and f.read(5) == b""
+        f.seek(100)
+        assert f.read(10) == data[100:110]
+        before = len(asked)
+        f.seek(8000)  # close: read on
+        assert f.read(10) == data[8000:8010] and len(asked) == before
+        f.seek(90_000)  # far: ask for that part
+        assert f.read(10) == data[90_000:90_010] and asked[before:] == [90_000]
